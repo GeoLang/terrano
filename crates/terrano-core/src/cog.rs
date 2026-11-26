@@ -20,11 +20,10 @@
 
 use crate::Error;
 use crate::banded::BandedRaster;
-use crate::geotiff::{GeoTiffMetadata, SampleFormat, geo_metadata};
+use crate::geotiff::{GeoTiffMetadata, Sample, SampleFormat, SampleGrid, TypedBand, geo_metadata};
 use crate::raster::Raster;
 use std::io::{self, Seek, SeekFrom, Write};
 
-/// Configuration for COG output.
 #[derive(Debug, Clone)]
 pub struct CogParams {
     /// Internal tile width (typically 256 or 512).
@@ -63,6 +62,8 @@ pub struct CogParams {
     /// their range, both for the source samples and for the block averages
     /// that build the overviews.
     pub format: SampleFormat,
+    // tiff ColorMap entries as red, green and blue from 0 to 65535, one per sample value
+    pub palette: Option<Vec<[u16; 3]>>,
 }
 
 impl Default for CogParams {
@@ -79,6 +80,7 @@ impl Default for CogParams {
             deflate: false,
             nodata: Some(f64::NAN),
             format: SampleFormat::F64,
+            palette: None,
         }
     }
 }
@@ -208,6 +210,7 @@ fn write_bands<W: Write>(
     let overviews = &per_band[0];
 
     check_nodata(params.format, params.nodata)?;
+    check_palette(params, samples)?;
     let sizes: Vec<(usize, usize)> = std::iter::once((width, height))
         .chain(overviews.iter().map(|ov| (ov.width, ov.height)))
         .collect();
@@ -270,6 +273,7 @@ pub fn write_cog_tiles<W: Write + Seek>(
         ));
     }
     check_nodata(params.format, params.nodata)?;
+    check_palette(params, samples)?;
     let sizes: Vec<(usize, usize)> = (0..=params.overview_levels)
         .map(|level| (width.div_ceil(1 << level), height.div_ceil(1 << level)))
         .collect();
@@ -319,6 +323,10 @@ fn ifd_layouts(sizes: &[(usize, usize)], samples: usize, params: &CogParams) -> 
                 * height.div_ceil(params.tile_height as usize),
             overview: level > 0,
             nodata: nodata.clone(),
+            color_map_shorts: params
+                .palette
+                .as_ref()
+                .map_or(0, |palette| palette.len() * 3),
         })
         .collect()
 }
@@ -454,10 +462,95 @@ fn check_nodata(format: SampleFormat, nodata: Option<f64>) -> Result<(), Error> 
     )))
 }
 
-/// Split per-band planes into pixel-interleaved tiles of raw sample bytes.
-///
-/// `nodata` fills the padding past the image edge and replaces NaN samples,
-/// so the value the file declares absent is the one actually stored.
+fn check_palette(params: &CogParams, samples: usize) -> Result<(), Error> {
+    let Some(palette) = &params.palette else {
+        return Ok(());
+    };
+    // tiff 6.0 palette images have one sample per pixel indexing 2^BitsPerSample colours
+    if samples != 1 {
+        return Err(Error::InvalidInput(format!(
+            "a palette cog has one band, this one has {samples}"
+        )));
+    }
+    if !matches!(params.format, SampleFormat::U8 | SampleFormat::U16) {
+        return Err(Error::InvalidInput(format!(
+            "a palette indexes u8 or u16 samples, not {}",
+            params.format.name()
+        )));
+    }
+    let entries = 1usize << params.format.bits();
+    if palette.len() != entries {
+        return Err(Error::InvalidInput(format!(
+            "a {} palette has {entries} entries, this one has {}",
+            params.format.name(),
+            palette.len()
+        )));
+    }
+    Ok(())
+}
+
+fn absent_value(format: SampleFormat, nodata: Option<f64>) -> f64 {
+    let integer = format.integer_range().is_some();
+    nodata.unwrap_or(if integer { 0.0 } else { f64::NAN })
+}
+
+pub fn typed_tile_bytes(
+    bands: &[TypedBand],
+    tile_col: usize,
+    tile_row: usize,
+    params: &CogParams,
+) -> Result<Vec<u8>, Error> {
+    let first = bands
+        .first()
+        .ok_or_else(|| Error::InvalidInput("a tile needs at least one band".into()))?;
+    let (width, height) = (first.width(), first.height());
+    let integer = params.format.integer_range().is_some();
+    for band in bands {
+        if band.format() != params.format {
+            return Err(Error::InvalidInput(format!(
+                "a {} band cannot fill a {} tile",
+                band.format().name(),
+                params.format.name()
+            )));
+        }
+        if (band.width(), band.height()) != (width, height) {
+            return Err(Error::InvalidInput(format!(
+                "band is {}x{}, first band is {width}x{height}",
+                band.width(),
+                band.height()
+            )));
+        }
+        if integer && band.integer_nodata() != params.nodata {
+            return Err(Error::InvalidInput(format!(
+                "band nodata {:?} differs from CogParams::nodata {:?}",
+                band.integer_nodata(),
+                params.nodata
+            )));
+        }
+    }
+    let mut absent = Vec::new();
+    params
+        .format
+        .encode(absent_value(params.format, params.nodata), &mut absent);
+    let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
+    let mut tile = Vec::with_capacity(tile_width * tile_height * bands.len() * absent.len());
+    for y in 0..tile_height {
+        let row = tile_row * tile_height + y;
+        for x in 0..tile_width {
+            let col = tile_col * tile_width + x;
+            let inside = col < width && row < height;
+            for band in bands {
+                if inside && !band.is_absent(row * width + col) {
+                    band.push_le_bytes(row * width + col, &mut tile);
+                } else {
+                    tile.extend_from_slice(&absent);
+                }
+            }
+        }
+    }
+    Ok(tile)
+}
+
 fn bands_to_tiles(
     planes: &[&[f64]],
     width: usize,
@@ -468,7 +561,7 @@ fn bands_to_tiles(
     nodata: Option<f64>,
 ) -> Result<Vec<Vec<u8>>, Error> {
     let integer = format.integer_range().is_some();
-    let padding = nodata.unwrap_or(if integer { 0.0 } else { f64::NAN });
+    let padding = absent_value(format, nodata);
     let tiles_across = width.div_ceil(tile_w);
     let tiles_down = height.div_ceil(tile_h);
     let mut tiles = Vec::with_capacity(tiles_across * tiles_down);
@@ -543,15 +636,12 @@ fn nodata_text(value: f64) -> String {
     }
 }
 
-/// Byte layout of one level's IFD.
-///
-/// The size used to place the IFD and the bytes later written for it both
-/// come from here, so they cannot drift apart as optional entries change.
 struct IfdLayout {
     samples: usize,
     n_tiles: usize,
     overview: bool,
     nodata: Option<String>,
+    color_map_shorts: usize,
 }
 
 impl IfdLayout {
@@ -575,6 +665,7 @@ impl IfdLayout {
             + usize::from(self.overview)
             + 2 * usize::from(self.samples > 1)
             + usize::from(self.nodata.is_some())
+            + usize::from(self.color_map_shorts > 0)
     }
 
     fn directory_bytes(&self) -> usize {
@@ -603,6 +694,7 @@ impl IfdLayout {
             + sample_array_bytes(self.samples)
             + self.extra_sample_bytes()
             + self.nodata_bytes()
+            + self.color_map_shorts * 2
             + self.tile_array_bytes()
     }
 }
@@ -632,7 +724,8 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
     let formats_off = bits_off + if samples > 2 { samples as u32 * 2 } else { 0 };
     let extra_off = aux + GEO_BYTES as u32 + sample_array_bytes(samples) as u32;
     let nodata_off = extra_off + layout.extra_sample_bytes() as u32;
-    let arrays_off = nodata_off + layout.nodata_bytes() as u32;
+    let color_map_off = nodata_off + layout.nodata_bytes() as u32;
+    let arrays_off = color_map_off + layout.color_map_shorts as u32 * 2;
 
     // one short per sample: inline while two fit in the value field
     let packed = |value: u32| -> u32 {
@@ -660,10 +753,21 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
     };
     push_entry(&mut buf, 258, 3, samples as u32, bits_value);
     push_entry(&mut buf, 259, 3, 1, if args.params.deflate { 8 } else { 1 });
-    push_entry(&mut buf, 262, 3, 1, 1);
+    // tiff PhotometricInterpretation 3 is palette colour, 1 is min-is-black
+    let photometric = if layout.color_map_shorts > 0 { 3 } else { 1 };
+    push_entry(&mut buf, 262, 3, 1, photometric);
     push_entry(&mut buf, 277, 3, 1, samples as u32);
     if samples > 1 {
         push_entry(&mut buf, 284, 3, 1, 1);
+    }
+    if layout.color_map_shorts > 0 {
+        push_entry(
+            &mut buf,
+            320,
+            3,
+            layout.color_map_shorts as u32,
+            color_map_off,
+        );
     }
     push_entry(&mut buf, 322, 3, 1, args.params.tile_width);
     push_entry(&mut buf, 323, 3, 1, args.params.tile_height);
@@ -771,6 +875,15 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
         buf.push(0);
     }
 
+    if let Some(palette) = &args.params.palette {
+        // tiff ColorMap lists every red, then every green, then every blue
+        for channel in 0..3 {
+            for entry in palette {
+                push_u16(&mut buf, entry[channel]);
+            }
+        }
+    }
+
     if n_tiles > 1 {
         for &offset in args.tile_offsets {
             push_u32(&mut buf, offset);
@@ -853,7 +966,6 @@ impl RangeRead for &[u8] {
     }
 }
 
-/// one resolution level of a cog: the full image or an overview
 #[derive(Debug, Clone)]
 pub struct CogLevel {
     pub width: usize,
@@ -871,6 +983,7 @@ pub struct CogLevel {
     bits: u32,
     format: u32,
     nodata: Option<f64>,
+    palette: Option<Vec<[u16; 3]>>,
     mask: Option<TransparencyMask>,
 }
 
@@ -894,6 +1007,10 @@ impl CogLevel {
 
     pub fn nodata(&self) -> Option<f64> {
         self.nodata
+    }
+
+    pub fn palette(&self) -> Option<&[[u16; 3]]> {
+        self.palette.as_deref()
     }
 }
 
@@ -1064,11 +1181,12 @@ fn decompressed_tile(compression: u16, bytes: Vec<u8>, expected: usize) -> Resul
     Ok(raw)
 }
 
-fn blank_masked_pixels(
+fn blank_masked_pixels<T: Copy>(
     l: &CogLevel,
     mask: &TransparencyMask,
     stored: Vec<u8>,
-    values: &mut [f64],
+    values: &mut [T],
+    absent: T,
 ) -> Result<(), Error> {
     let row_bytes = (l.tile_width * mask.bits as usize).div_ceil(8);
     let opacity = decompressed_tile(mask.compression, stored, row_bytes * l.tile_height)?;
@@ -1082,7 +1200,7 @@ fn blank_masked_pixels(
             opacity[row_start + col] != 0
         };
         if !opaque {
-            pixel_samples.fill(f64::NAN);
+            pixel_samples.fill(absent);
         }
     }
     Ok(())
@@ -1173,9 +1291,6 @@ impl<R: RangeRead> CogReader<R> {
         Ok(bands.into_bands().remove(0))
     }
 
-    /// read a pixel window from one level as one [`Raster`] per band,
-    /// decoding each touched tile once. single-band files come back with
-    /// one band. pixels outside the image come back NaN
     pub fn read_window_bands(
         &self,
         level: usize,
@@ -1184,8 +1299,133 @@ impl<R: RangeRead> CogReader<R> {
         cols: usize,
         rows: usize,
     ) -> Result<BandedRaster, Error> {
-        let l = self.level_at(level)?.clone();
-        let mut out = vec![vec![f64::NAN; cols * rows]; l.samples];
+        let l = self.level_at(level)?;
+        let window = PixelWindow {
+            col0,
+            row0,
+            cols,
+            rows,
+        };
+        let fill = PlaneFill {
+            absent: f64::NAN,
+            // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
+            empty_tile: if l.nodata.is_some() { f64::NAN } else { 0.0 },
+        };
+        let planes = self.read_planes(l, window, fill, |bytes| decode_tile(l, bytes))?;
+        let bands = planes
+            .into_iter()
+            .map(|plane| Raster::from_vec(cols, rows, plane, l.pixel_width, f64::NAN))
+            .collect::<Result<Vec<_>, _>>()?;
+        BandedRaster::new(bands)
+    }
+
+    pub fn read_window_typed(
+        &self,
+        level: usize,
+        col0: usize,
+        row0: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Vec<TypedBand>, Error> {
+        let l = self.level_at(level)?;
+        let window = PixelWindow {
+            col0,
+            row0,
+            cols,
+            rows,
+        };
+        match l.sample_format() {
+            SampleFormat::U8 => self.read_integer_bands(l, window, |samples, nodata| {
+                TypedBand::U8 { samples, nodata }
+            }),
+            SampleFormat::I8 => self.read_integer_bands(l, window, |samples, nodata| {
+                TypedBand::I8 { samples, nodata }
+            }),
+            SampleFormat::U16 => self.read_integer_bands(l, window, |samples, nodata| {
+                TypedBand::U16 { samples, nodata }
+            }),
+            SampleFormat::I16 => self.read_integer_bands(l, window, |samples, nodata| {
+                TypedBand::I16 { samples, nodata }
+            }),
+            SampleFormat::U32 => self.read_integer_bands(l, window, |samples, nodata| {
+                TypedBand::U32 { samples, nodata }
+            }),
+            SampleFormat::I32 => self.read_integer_bands(l, window, |samples, nodata| {
+                TypedBand::I32 { samples, nodata }
+            }),
+            SampleFormat::F32 => {
+                let fill = PlaneFill {
+                    absent: f32::NAN,
+                    empty_tile: if l.nodata.is_some() { f32::NAN } else { 0.0 },
+                };
+                let planes = self.read_planes(l, window, fill, |bytes| {
+                    let mut values = native_samples::<f32>(&unpacked_tile(l, bytes)?);
+                    blank_declared_nodata(&mut values, l.nodata, f32::NAN);
+                    Ok(values)
+                })?;
+                planes
+                    .into_iter()
+                    .map(|plane| {
+                        SampleGrid::new(cols, rows, l.pixel_width, plane).map(TypedBand::F32)
+                    })
+                    .collect()
+            }
+            SampleFormat::F64 => Ok(self
+                .read_window_bands(level, col0, row0, cols, rows)?
+                .into_bands()
+                .into_iter()
+                .map(TypedBand::F64)
+                .collect()),
+        }
+    }
+
+    fn read_integer_bands<T: Sample>(
+        &self,
+        l: &CogLevel,
+        window: PixelWindow,
+        band: impl Fn(SampleGrid<T>, Option<T>) -> TypedBand,
+    ) -> Result<Vec<TypedBand>, Error> {
+        check_nodata(T::FORMAT, l.nodata)?;
+        let nodata = l.nodata.map(T::from_f64);
+        if l.mask.is_some() && nodata.is_none() {
+            return Err(Error::Format(format!(
+                "this {} level has a transparency mask and no GDAL_NODATA, so an integer read \
+                 has no value to give masked pixels",
+                T::FORMAT.name()
+            )));
+        }
+        // gdal NullBlock fills integer tiles with no bytes with nodata, or zero without one
+        let absent = nodata.unwrap_or(T::from_f64(0.0));
+        let fill = PlaneFill {
+            absent,
+            empty_tile: absent,
+        };
+        let planes = self.read_planes(l, window, fill, |bytes| {
+            Ok(native_samples::<T>(&unpacked_tile(l, bytes)?))
+        })?;
+        planes
+            .into_iter()
+            .map(|plane| {
+                SampleGrid::new(window.cols, window.rows, l.pixel_width, plane)
+                    .map(|samples| band(samples, nodata))
+            })
+            .collect()
+    }
+
+    fn read_planes<T: Copy>(
+        &self,
+        l: &CogLevel,
+        window: PixelWindow,
+        fill: PlaneFill<T>,
+        decode: impl Fn(Vec<u8>) -> Result<Vec<T>, Error>,
+    ) -> Result<Vec<Vec<T>>, Error> {
+        let PixelWindow {
+            col0,
+            row0,
+            cols,
+            rows,
+        } = window;
+        let mut out = vec![vec![fill.absent; cols * rows]; l.samples];
         if col0 < l.width && row0 < l.height && cols > 0 && rows > 0 {
             let last_col = (col0 + cols - 1).min(l.width - 1);
             let last_row = (row0 + rows - 1).min(l.height - 1);
@@ -1215,30 +1455,24 @@ impl<R: RangeRead> CogReader<R> {
             let mut fetched = self.source.read_ranges(&ranges)?;
             let mut stored_masks = fetched.split_off(stored_image_count).into_iter();
             let mut stored_images = fetched.into_iter();
-            // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
-            let sparse_value = if l.nodata.is_some() { f64::NAN } else { 0.0 };
             for (tc, tr) in tiles {
                 let mut values = if l.tile_byte_counts[tr * l.tiles_across() + tc] == 0 {
-                    vec![sparse_value; l.tile_width * l.tile_height * l.samples]
+                    vec![fill.empty_tile; l.tile_width * l.tile_height * l.samples]
                 } else {
                     let bytes = stored_images
                         .next()
                         .expect("read_ranges returns one result per range");
-                    decode_tile(&l, bytes)?
+                    decode(bytes)?
                 };
                 if let (Some(mask), Some(stored)) = (&l.mask, stored_masks.next()) {
-                    blank_masked_pixels(&l, mask, stored, &mut values)?;
+                    blank_masked_pixels(l, mask, stored, &mut values, fill.absent)?;
                 }
                 for (band, plane) in out.iter_mut().enumerate() {
-                    copy_tile(&values, &l, band, tc, tr, col0, row0, cols, rows, plane);
+                    copy_tile(&values, l, band, (tc, tr), window, plane);
                 }
             }
         }
-        let bands = out
-            .into_iter()
-            .map(|plane| Raster::from_vec(cols, rows, plane, l.pixel_width, f64::NAN))
-            .collect::<Result<Vec<_>, _>>()?;
-        BandedRaster::new(bands)
+        Ok(out)
     }
 
     fn level_at(&self, level: usize) -> Result<&CogLevel, Error> {
@@ -1248,10 +1482,7 @@ impl<R: RangeRead> CogReader<R> {
     }
 }
 
-/// raw tile bytes to f64 samples: decompress, undo the predictor, widen
-/// the sample type, and map the declared nodata to NaN. multi-band samples
-/// stay pixel-interleaved
-fn decode_tile(l: &CogLevel, bytes: Vec<u8>) -> Result<Vec<f64>, Error> {
+fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
     let sample = (l.bits / 8) as usize;
     let expected = l.tile_width * l.tile_height * l.samples * sample;
     let mut raw = decompressed_tile(l.compression, bytes, expected)?;
@@ -1261,15 +1492,25 @@ fn decode_tile(l: &CogLevel, bytes: Vec<u8>) -> Result<Vec<f64>, Error> {
         3 => raw = undo_fp(&raw, l.tile_width * l.samples, sample),
         other => return Err(Error::Format(format!("predictor {other} unsupported"))),
     }
-    let mut vals = widen(&raw, l.bits, l.format);
-    if let Some(nd) = l.nodata {
-        for v in &mut vals {
-            if *v == nd || (nd.is_nan() && v.is_nan()) {
-                *v = f64::NAN;
-            }
+    Ok(raw)
+}
+
+fn decode_tile(l: &CogLevel, bytes: Vec<u8>) -> Result<Vec<f64>, Error> {
+    let mut values = widen(&unpacked_tile(l, bytes)?, l.sample_format());
+    blank_declared_nodata(&mut values, l.nodata, f64::NAN);
+    Ok(values)
+}
+
+fn blank_declared_nodata<T: Sample>(values: &mut [T], nodata: Option<f64>, nan: T) {
+    let Some(nodata) = nodata else {
+        return;
+    };
+    for value in values {
+        let wide = value.to_f64();
+        if wide == nodata || (nodata.is_nan() && wide.is_nan()) {
+            *value = nan;
         }
     }
-    Ok(vals)
 }
 
 /// undo per-row horizontal differencing of integer samples (predictor 2).
@@ -1324,54 +1565,58 @@ fn undo_fp(raw: &[u8], count: usize, sample: usize) -> Vec<u8> {
     out
 }
 
-/// widen little-endian samples of the declared format to f64
-fn widen(raw: &[u8], bits: u32, format: u32) -> Vec<f64> {
-    let le2 = |c: &[u8]| [c[0], c[1]];
-    let le4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
-    match (format, bits) {
-        (1, 8) => raw.iter().map(|&b| f64::from(b)).collect(),
-        (2, 8) => raw.iter().map(|&b| f64::from(b as i8)).collect(),
-        (1, 16) => raw
-            .chunks_exact(2)
-            .map(|c| f64::from(u16::from_le_bytes(le2(c))))
-            .collect(),
-        (2, 16) => raw
-            .chunks_exact(2)
-            .map(|c| f64::from(i16::from_le_bytes(le2(c))))
-            .collect(),
-        (1, 32) => raw
-            .chunks_exact(4)
-            .map(|c| f64::from(u32::from_le_bytes(le4(c))))
-            .collect(),
-        (2, 32) => raw
-            .chunks_exact(4)
-            .map(|c| f64::from(i32::from_le_bytes(le4(c))))
-            .collect(),
-        (3, 32) => raw
-            .chunks_exact(4)
-            .map(|c| f64::from(f32::from_le_bytes(le4(c))))
-            .collect(),
-        _ => raw
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().expect("8-byte samples")))
-            .collect(),
+fn native_samples<T: Sample>(raw: &[u8]) -> Vec<T> {
+    raw.chunks_exact(size_of::<T>())
+        .map(T::from_le_slice)
+        .collect()
+}
+
+fn widened_samples<T: Sample>(raw: &[u8]) -> Vec<f64> {
+    raw.chunks_exact(size_of::<T>())
+        .map(|bytes| T::from_le_slice(bytes).to_f64())
+        .collect()
+}
+
+fn widen(raw: &[u8], format: SampleFormat) -> Vec<f64> {
+    match format {
+        SampleFormat::U8 => widened_samples::<u8>(raw),
+        SampleFormat::I8 => widened_samples::<i8>(raw),
+        SampleFormat::U16 => widened_samples::<u16>(raw),
+        SampleFormat::I16 => widened_samples::<i16>(raw),
+        SampleFormat::U32 => widened_samples::<u32>(raw),
+        SampleFormat::I32 => widened_samples::<i32>(raw),
+        SampleFormat::F32 => widened_samples::<f32>(raw),
+        SampleFormat::F64 => widened_samples::<f64>(raw),
     }
 }
 
-/// copy one band of a decoded tile into the window buffer
-#[allow(clippy::too_many_arguments)]
-fn copy_tile(
-    values: &[f64],
-    l: &CogLevel,
-    band: usize,
-    tc: usize,
-    tr: usize,
+#[derive(Clone, Copy)]
+struct PixelWindow {
     col0: usize,
     row0: usize,
     cols: usize,
     rows: usize,
-    out: &mut [f64],
+}
+
+struct PlaneFill<T> {
+    absent: T,
+    empty_tile: T,
+}
+
+fn copy_tile<T: Copy>(
+    values: &[T],
+    l: &CogLevel,
+    band: usize,
+    (tc, tr): (usize, usize),
+    window: PixelWindow,
+    out: &mut [T],
 ) {
+    let PixelWindow {
+        col0,
+        row0,
+        cols,
+        rows,
+    } = window;
     let tile_x = tc * l.tile_width;
     let tile_y = tr * l.tile_height;
     for ty in 0..l.tile_height {
@@ -1423,6 +1668,36 @@ impl ShortList {
     }
 }
 
+fn read_color_map<R: RangeRead>(
+    source: &R,
+    at: u32,
+    count: u32,
+    bits: u32,
+) -> Result<Vec<[u16; 3]>, Error> {
+    // tiff 6.0 ColorMap holds 3 * 2^BitsPerSample shorts
+    if bits > 16 || u64::from(count) != 3u64 << bits {
+        return Err(Error::Format(format!(
+            "ColorMap has {count} values, and a {bits} bit palette needs three per sample value"
+        )));
+    }
+    let bytes = source.read_range(u64::from(at), u64::from(count) * 2)?;
+    let shorts: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let entries = shorts.len() / 3;
+    // tiff ColorMap lists every red, then every green, then every blue
+    Ok((0..entries)
+        .map(|index| {
+            [
+                shorts[index],
+                shorts[entries + index],
+                shorts[2 * entries + index],
+            ]
+        })
+        .collect())
+}
+
 fn parse_ifd<R: RangeRead>(
     source: &R,
     block: &[u8],
@@ -1441,6 +1716,7 @@ fn parse_ifd<R: RangeRead>(
     let (mut geokeys_at, mut geokeys_count) = (0u32, 0u32);
     let (mut nodata_at, mut nodata_count) = (0u32, 0u32);
     let mut nodata_inline = [0u8; 4];
+    let (mut color_map_at, mut color_map_count) = (0u32, 0u32);
 
     for i in 0..count {
         let e = i * 12;
@@ -1455,6 +1731,10 @@ fn parse_ifd<R: RangeRead>(
             277 => samples = value & 0xffff,
             284 => planar = value & 0xffff,
             317 => predictor = value & 0xffff,
+            320 => {
+                color_map_at = value;
+                color_map_count = entry_count;
+            }
             322 => tile_w = value as usize,
             323 => tile_h = value as usize,
             339 => format_entry = ShortList::at(block, e, entry_count),
@@ -1553,6 +1833,12 @@ fn parse_ifd<R: RangeRead>(
         None
     };
 
+    let palette = if color_map_count == 0 {
+        None
+    } else {
+        Some(read_color_map(source, color_map_at, color_map_count, bits)?)
+    };
+
     let tile_offsets = tile_array(source, block, count, 324)?;
     let tile_byte_counts = tile_array(source, block, count, 325)?;
     let expected_tiles = width.div_ceil(tile_w) * height.div_ceil(tile_h);
@@ -1611,6 +1897,7 @@ fn parse_ifd<R: RangeRead>(
             bits,
             format,
             nodata,
+            palette,
             mask: None,
         },
         meta,
@@ -3178,6 +3465,8 @@ mod tests {
         height: u32,
         side: u32,
         samples: u32,
+        format: SampleFormat,
+        nodata: Option<&'static str>,
         mask_bits: u32,
         image_tiles: Vec<Vec<u8>>,
         mask_tiles: Vec<Vec<u8>>,
@@ -3190,6 +3479,8 @@ mod tests {
         new_subfile_type: u32,
         samples: u32,
         bits: u32,
+        sample_format: u32,
+        nodata: Option<&'a str>,
         tiles: &'a [Vec<u8>],
     }
 
@@ -3201,7 +3492,9 @@ mod tests {
                 side: self.side,
                 new_subfile_type: u32::from(overview),
                 samples: self.samples,
-                bits: 8,
+                bits: u32::from(self.format.bits()),
+                sample_format: u32::from(self.format.tag_value()),
+                nodata: self.nodata,
                 tiles: &self.image_tiles,
             }
         }
@@ -3214,6 +3507,8 @@ mod tests {
                 new_subfile_type: 4 | u32::from(overview),
                 samples: 1,
                 bits: self.mask_bits,
+                sample_format: 1,
+                nodata: None,
                 tiles: &self.mask_tiles,
             }
         }
@@ -3221,7 +3516,9 @@ mod tests {
 
     impl MaskedCogIfd<'_> {
         fn entries(&self, first: bool) -> u32 {
-            13 + u32::from(self.new_subfile_type != 0) + if first { 3 } else { 0 }
+            13 + u32::from(self.new_subfile_type != 0)
+                + if first { 3 } else { 0 }
+                + u32::from(self.nodata.is_some())
         }
 
         fn byte_count_bytes(&self) -> u32 {
@@ -3355,12 +3652,27 @@ mod tests {
             push_entry(&mut buf, 323, 3, 1, ifd.side);
             push_entry(&mut buf, 324, 4, tile_count, offsets_value);
             push_entry(&mut buf, 325, count_type, tile_count, counts_value);
-            push_entry(&mut buf, 339, 3, ifd.samples, per_sample(1));
+            push_entry(&mut buf, 339, 3, ifd.samples, per_sample(ifd.sample_format));
             let aux = directory_starts[index] + 2 + entries * 12 + 4;
             if first {
                 push_entry(&mut buf, 33550, 12, 3, aux);
                 push_entry(&mut buf, 33922, 12, 6, aux + 24);
                 push_entry(&mut buf, 34735, 3, GEO_KEY_SHORTS as u32, aux + 72);
+            }
+            if let Some(text) = ifd.nodata {
+                assert!(
+                    text.len() < INLINE_BYTES,
+                    "only inline nodata text is built"
+                );
+                let mut inline = [0u8; INLINE_BYTES];
+                inline[..text.len()].copy_from_slice(text.as_bytes());
+                push_entry(
+                    &mut buf,
+                    42113,
+                    2,
+                    text.len() as u32 + 1,
+                    u32::from_le_bytes(inline),
+                );
             }
             push_u32(
                 &mut buf,
@@ -3417,13 +3729,14 @@ mod tests {
     }
 
     fn masked_cog_value(col: u32, row: u32, sample: u32) -> u8 {
-        ((col + 3 * row + 50 * sample) % 200 + 1) as u8
+        ((col + 3 * row + 50 * sample) % 100 + 1) as u8
     }
 
     fn masked_cog_level(
         (width, height): (u32, u32),
         samples: u32,
         mask_bits: u32,
+        format: SampleFormat,
         opaque: impl Fn(u32, u32) -> bool,
     ) -> MaskedCogLevel {
         let side = 32;
@@ -3438,7 +3751,8 @@ mod tests {
                     for x in 0..side {
                         let (col, row) = (tile_col * side + x, tile_row * side + y);
                         for sample in 0..samples {
-                            image_tile.push(masked_cog_value(col, row, sample));
+                            let value = f64::from(masked_cog_value(col, row, sample));
+                            format.encode(value, &mut image_tile);
                         }
                         if !opaque(col, row) {
                             continue;
@@ -3460,6 +3774,8 @@ mod tests {
             height,
             side,
             samples,
+            format,
+            nodata: None,
             mask_bits,
             image_tiles,
             mask_tiles,
@@ -3499,9 +3815,21 @@ mod tests {
         let second_overview_opaque = |_col: u32, row: u32| row % 5 != 0;
         for mask_bits in [1, 8] {
             let tiff = build_masked_cog(&[
-                masked_cog_level((96, 64), 2, mask_bits, full_opaque),
-                masked_cog_level((48, 32), 2, mask_bits, first_overview_opaque),
-                masked_cog_level((24, 16), 2, mask_bits, second_overview_opaque),
+                masked_cog_level((96, 64), 2, mask_bits, SampleFormat::U8, full_opaque),
+                masked_cog_level(
+                    (48, 32),
+                    2,
+                    mask_bits,
+                    SampleFormat::U8,
+                    first_overview_opaque,
+                ),
+                masked_cog_level(
+                    (24, 16),
+                    2,
+                    mask_bits,
+                    SampleFormat::U8,
+                    second_overview_opaque,
+                ),
             ]);
             let chain = ifd_chain(&tiff);
             let subfile_types: Vec<Option<u32>> = chain.iter().map(|ifd| ifd.value(254)).collect();
@@ -3523,8 +3851,8 @@ mod tests {
     #[test]
     fn small_tile_byte_counts_stored_as_short_address_the_right_tiles() {
         let tiff = build_masked_cog(&[
-            masked_cog_level((96, 64), 1, 1, |col, _row| col < 40),
-            masked_cog_level((48, 32), 1, 1, |_col, row| row < 10),
+            masked_cog_level((96, 64), 1, 1, SampleFormat::U8, |col, _row| col < 40),
+            masked_cog_level((48, 32), 1, 1, SampleFormat::U8, |_col, row| row < 10),
         ]);
         let chain = ifd_chain(&tiff);
         let count_types: Vec<u16> = chain.iter().map(|ifd| ifd.entry(325).unwrap().0).collect();
@@ -3537,7 +3865,13 @@ mod tests {
 
     #[test]
     fn a_masked_window_fetches_only_the_image_and_mask_tiles_it_touches() {
-        let tiff = build_masked_cog(&[masked_cog_level((96, 64), 1, 1, |col, _row| col < 40)]);
+        let tiff = build_masked_cog(&[masked_cog_level(
+            (96, 64),
+            1,
+            1,
+            SampleFormat::U8,
+            |col, _row| col < 40,
+        )]);
         let reader = CogReader::open(RecordingReader {
             data: tiff.as_slice(),
             fetched: Cell::new(0),
@@ -3563,7 +3897,7 @@ mod tests {
 
     #[test]
     fn a_sparse_mask_tile_masks_its_pixels_without_a_fetch() {
-        let mut level = masked_cog_level((96, 64), 1, 1, |_col, _row| true);
+        let mut level = masked_cog_level((96, 64), 1, 1, SampleFormat::U8, |_col, _row| true);
         level.image_tiles[1] = Vec::new();
         level.mask_tiles[1] = Vec::new();
         let tiff = build_masked_cog(&[level]);
@@ -3577,7 +3911,7 @@ mod tests {
     #[test]
     fn a_sparse_image_tile_under_a_stored_mask_reads_as_zero_where_opaque() {
         let opaque = |col: u32, _row: u32| col % 2 == 0;
-        let mut level = masked_cog_level((96, 64), 1, 1, opaque);
+        let mut level = masked_cog_level((96, 64), 1, 1, SampleFormat::U8, opaque);
         level.image_tiles[1] = Vec::new();
         let tiff = build_masked_cog(&[level]);
         let reader = CogReader::open(NoEmptyRanges(tiff.as_slice())).unwrap();
@@ -3722,5 +4056,521 @@ mod tests {
         for i in 0..64 * 64 {
             assert_eq!(window.data()[i], raster.data()[i]);
         }
+    }
+
+    fn splitmix(seed: u64, index: usize) -> [u8; 8] {
+        let mut z = ((seed << 32) ^ index as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)).to_le_bytes()
+    }
+
+    fn integer_band<T: Sample>(
+        (width, height): (usize, usize),
+        seed: u64,
+        nodata: Option<f64>,
+        band: impl Fn(SampleGrid<T>, Option<T>) -> TypedBand,
+    ) -> TypedBand {
+        let nodata = nodata.map(T::from_f64);
+        let values = (0..width * height)
+            .map(|index| match nodata {
+                Some(sentinel) if index % 7 == 3 => sentinel,
+                _ => T::from_le_slice(&splitmix(seed, index)),
+            })
+            .collect();
+        band(SampleGrid::new(width, height, 1.0, values).unwrap(), nodata)
+    }
+
+    fn float_values<T: Sample>(count: usize, seed: u64, nan: T) -> Vec<T> {
+        (0..count)
+            .map(|index| {
+                let value = T::from_le_slice(&splitmix(seed, index));
+                if index % 7 == 3 {
+                    nan
+                } else if value.to_f64().is_finite() {
+                    value
+                } else {
+                    T::from_f64(0.5)
+                }
+            })
+            .collect()
+    }
+
+    fn pattern_band(
+        format: SampleFormat,
+        (width, height): (usize, usize),
+        seed: u64,
+        nodata: Option<f64>,
+    ) -> TypedBand {
+        let size = (width, height);
+        match format {
+            SampleFormat::U8 => integer_band(size, seed, nodata, |samples, nodata| TypedBand::U8 {
+                samples,
+                nodata,
+            }),
+            SampleFormat::I8 => integer_band(size, seed, nodata, |samples, nodata| TypedBand::I8 {
+                samples,
+                nodata,
+            }),
+            SampleFormat::U16 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::U16 { samples, nodata }
+            }),
+            SampleFormat::I16 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::I16 { samples, nodata }
+            }),
+            SampleFormat::U32 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::U32 { samples, nodata }
+            }),
+            SampleFormat::I32 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::I32 { samples, nodata }
+            }),
+            SampleFormat::F32 => TypedBand::F32(
+                SampleGrid::new(
+                    width,
+                    height,
+                    1.0,
+                    float_values(width * height, seed, f32::NAN),
+                )
+                .unwrap(),
+            ),
+            SampleFormat::F64 => TypedBand::F64(
+                Raster::from_vec(
+                    width,
+                    height,
+                    float_values(width * height, seed, f64::NAN),
+                    1.0,
+                    f64::NAN,
+                )
+                .unwrap(),
+            ),
+        }
+    }
+
+    fn declared_nodata(format: SampleFormat, declared: bool) -> Option<f64> {
+        declared.then(|| format.integer_range().map_or(-9999.0, |(_, high)| high))
+    }
+
+    fn assert_same_samples(got: &TypedBand, want: &TypedBand, what: &str) {
+        assert_eq!(got.format(), want.format(), "{what}: format");
+        assert_eq!(
+            (got.width(), got.height()),
+            (want.width(), want.height()),
+            "{what}: size"
+        );
+        assert_eq!(
+            got.integer_nodata(),
+            want.integer_nodata(),
+            "{what}: nodata"
+        );
+        let float = want.format().integer_range().is_none();
+        for index in 0..want.width() * want.height() {
+            if float && want.is_absent(index) {
+                assert!(
+                    got.is_absent(index),
+                    "{what}: sample {index} should be absent"
+                );
+                continue;
+            }
+            let (mut got_bytes, mut want_bytes) = (Vec::new(), Vec::new());
+            got.push_le_bytes(index, &mut got_bytes);
+            want.push_le_bytes(index, &mut want_bytes);
+            assert_eq!(got_bytes, want_bytes, "{what}: sample {index}");
+        }
+    }
+
+    #[test]
+    fn every_format_round_trips_through_write_cog_tiles_and_read_window_typed() {
+        let (width, height) = (37usize, 21usize);
+        for format in SampleFormat::ALL {
+            for declared in [false, true] {
+                for deflate in [false, true] {
+                    let what = format!("{} nodata {declared} deflate {deflate}", format.name());
+                    let params = CogParams {
+                        tile_width: 16,
+                        tile_height: 16,
+                        overview_levels: 1,
+                        deflate,
+                        nodata: declared_nodata(format, declared),
+                        format,
+                        ..CogParams::default()
+                    };
+                    let levels: Vec<Vec<TypedBand>> = (0..2usize)
+                        .map(|level| {
+                            let size = (width.div_ceil(1 << level), height.div_ceil(1 << level));
+                            (0..2)
+                                .map(|band| {
+                                    pattern_band(
+                                        format,
+                                        size,
+                                        (level * 2 + band) as u64,
+                                        params.nodata,
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let mut file = io::Cursor::new(Vec::new());
+                    write_cog_tiles(
+                        width,
+                        height,
+                        2,
+                        &params,
+                        |level, tile_col, tile_row| {
+                            typed_tile_bytes(&levels[level], tile_col, tile_row, &params)
+                        },
+                        &mut file,
+                    )
+                    .unwrap();
+                    let bytes = file.into_inner();
+
+                    let reader = CogReader::open(bytes.as_slice()).unwrap();
+                    for (level, bands) in levels.iter().enumerate() {
+                        let read = reader
+                            .read_window_typed(level, 0, 0, bands[0].width(), bands[0].height())
+                            .unwrap();
+                        assert_eq!(read.len(), 2, "{what}");
+                        for (band, (got, want)) in read.iter().zip(bands).enumerate() {
+                            assert_same_samples(
+                                got,
+                                want,
+                                &format!("{what} level {level} band {band}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn lzw(bytes: &[u8]) -> Vec<u8> {
+        weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+            .encode(bytes)
+            .unwrap()
+    }
+
+    fn with_predictor(raw: &[u8], predictor: u16, width: usize, sample_bytes: usize) -> Vec<u8> {
+        let row_bytes = width * sample_bytes;
+        let mut out = Vec::with_capacity(raw.len());
+        for row in raw.chunks_exact(row_bytes) {
+            if predictor == 2 {
+                let samples: Vec<u32> = row
+                    .chunks_exact(sample_bytes)
+                    .map(|bytes| {
+                        let mut wide = [0u8; 4];
+                        wide[..sample_bytes].copy_from_slice(bytes);
+                        u32::from_le_bytes(wide)
+                    })
+                    .collect();
+                for (index, &sample) in samples.iter().enumerate() {
+                    let difference = if index == 0 {
+                        sample
+                    } else {
+                        sample.wrapping_sub(samples[index - 1])
+                    };
+                    out.extend_from_slice(&difference.to_le_bytes()[..sample_bytes]);
+                }
+            } else {
+                // byte planes, most significant first, then forward differencing
+                let mut planes = vec![0u8; row_bytes];
+                for (index, sample) in row.chunks_exact(sample_bytes).enumerate() {
+                    for plane in 0..sample_bytes {
+                        planes[plane * width + index] = sample[sample_bytes - 1 - plane];
+                    }
+                }
+                for index in (1..row_bytes).rev() {
+                    planes[index] = planes[index].wrapping_sub(planes[index - 1]);
+                }
+                out.extend_from_slice(&planes);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_format_reads_typed_through_lzw_and_deflate_with_its_predictor() {
+        let side = 16usize;
+        for format in SampleFormat::ALL {
+            // tiff predictor 2 differences whole integers, predictor 3 differences float bytes
+            let predictor: u16 = if format.integer_range().is_some() {
+                2
+            } else {
+                3
+            };
+            for declared in [false, true] {
+                let params = CogParams {
+                    tile_width: side as u32,
+                    tile_height: side as u32,
+                    nodata: declared_nodata(format, declared),
+                    format,
+                    ..CogParams::default()
+                };
+                let band = pattern_band(format, (side, side), 11, params.nodata);
+                let raw = typed_tile_bytes(std::slice::from_ref(&band), 0, 0, &params).unwrap();
+                let predicted = with_predictor(&raw, predictor, side, format.bytes() as usize);
+                let nodata = params.nodata.map(nodata_text);
+                for (compression, stored) in [(5u16, lzw(&predicted)), (8u16, zlib(&predicted))] {
+                    let tiff = build_test_tiff(
+                        side as u32,
+                        side as u32,
+                        u32::from(format.bits()),
+                        u32::from(format.tag_value()),
+                        compression,
+                        predictor,
+                        nodata.as_deref(),
+                        &stored,
+                    );
+                    let reader = CogReader::open(tiff.as_slice()).unwrap();
+                    let read = reader.read_window_typed(0, 0, 0, side, side).unwrap();
+                    assert_same_samples(
+                        &read[0],
+                        &band,
+                        &format!(
+                            "{} compression {compression} nodata {declared}",
+                            format.name()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn same_value(got: f64, want: f64) -> bool {
+        got == want || (got.is_nan() && want.is_nan())
+    }
+
+    #[test]
+    fn typed_reads_fill_outside_the_image_and_empty_tiles_as_gdal_does() {
+        for format in [SampleFormat::U16, SampleFormat::F32] {
+            for declared in [false, true] {
+                let what = format!("{} nodata {declared}", format.name());
+                let params = CogParams {
+                    tile_width: 16,
+                    tile_height: 16,
+                    overview_levels: 0,
+                    nodata: declared_nodata(format, declared),
+                    format,
+                    ..CogParams::default()
+                };
+                let band = pattern_band(format, (32, 32), 5, params.nodata);
+                let mut file = io::Cursor::new(Vec::new());
+                write_cog_tiles(
+                    32,
+                    32,
+                    1,
+                    &params,
+                    |_, tile_col, tile_row| {
+                        typed_tile_bytes(std::slice::from_ref(&band), tile_col, tile_row, &params)
+                    },
+                    &mut file,
+                )
+                .unwrap();
+                let mut tiff = file.into_inner();
+                blank_image_tile(&mut tiff, 1);
+
+                let reader = CogReader::open(NoEmptyRanges(tiff.as_slice())).unwrap();
+                let read = reader.read_window_typed(0, 0, 0, 40, 40).unwrap();
+                assert_eq!(read[0].format(), format, "{what}");
+                let integer = format.integer_range().is_some();
+                if integer {
+                    assert_eq!(read[0].integer_nodata(), params.nodata, "{what}");
+                }
+                let got = read[0].to_raster();
+                let want = band.to_raster();
+                // integer sentinels widen to NaN, so NaN here means the sentinel was read
+                let outside = if integer && !declared { 0.0 } else { f64::NAN };
+                let empty_tile = if declared { f64::NAN } else { 0.0 };
+                for row in 0..40 {
+                    for col in 0..40 {
+                        let value = got.data()[row * 40 + col];
+                        let expected = if row >= 32 || col >= 32 {
+                            outside
+                        } else if row < 16 && col >= 16 {
+                            empty_tile
+                        } else {
+                            want.data()[row * 32 + col]
+                        };
+                        assert!(
+                            same_value(value, expected),
+                            "{what} at {col},{row}: {value} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_reads_give_masked_pixels_the_sentinel_and_refuse_an_integer_mask_without_one() {
+        let opaque = |col: u32, row: u32| (col + row) % 3 != 0;
+        for format in SampleFormat::ALL {
+            for nodata in [Some("0"), None] {
+                let what = format!("{} nodata {nodata:?}", format.name());
+                let mut level = masked_cog_level((96, 64), 2, 1, format, opaque);
+                level.nodata = nodata;
+                let tiff = build_masked_cog(&[level]);
+                let reader = CogReader::open(tiff.as_slice()).unwrap();
+                let read = reader.read_window_typed(0, 0, 0, 96, 64);
+                let integer = format.integer_range().is_some();
+                if integer && nodata.is_none() {
+                    let err = read.unwrap_err().to_string();
+                    assert!(err.contains("mask"), "{what}: {err}");
+                    continue;
+                }
+                let bands = read.unwrap();
+                assert_eq!(bands.len(), 2, "{what}");
+                for (band, got) in bands.iter().enumerate() {
+                    assert_eq!(got.format(), format, "{what}");
+                    let sentinel = if integer { Some(0.0) } else { None };
+                    assert_eq!(got.integer_nodata(), sentinel, "{what}");
+                    let values = got.to_raster();
+                    for row in 0..64u32 {
+                        for col in 0..96u32 {
+                            let index = (row * 96 + col) as usize;
+                            if opaque(col, row) {
+                                assert!(!got.is_absent(index), "{what} band {band} {col},{row}");
+                                let want = f64::from(masked_cog_value(col, row, band as u32));
+                                assert_eq!(values.data()[index], want, "{what} band {band}");
+                            } else {
+                                assert!(got.is_absent(index), "{what} band {band} {col},{row}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_tile_bytes_refuses_bands_that_disagree_with_the_params() {
+        let band = pattern_band(SampleFormat::U8, (8, 8), 1, Some(255.0));
+        let params = CogParams {
+            tile_width: 8,
+            tile_height: 8,
+            format: SampleFormat::U8,
+            nodata: Some(0.0),
+            ..CogParams::default()
+        };
+        let err = typed_tile_bytes(std::slice::from_ref(&band), 0, 0, &params)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nodata"), "{err}");
+
+        let params = CogParams {
+            format: SampleFormat::U16,
+            nodata: Some(255.0),
+            ..params
+        };
+        let err = typed_tile_bytes(std::slice::from_ref(&band), 0, 0, &params)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("u8"), "{err}");
+    }
+
+    fn test_palette() -> Vec<[u16; 3]> {
+        (0..256u32)
+            .map(|index| {
+                [
+                    (index * 257) as u16,
+                    (65535 - index * 257) as u16,
+                    (index * 100) as u16,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_palette_round_trips_on_every_level_as_tiff_palette_colour() {
+        let palette = test_palette();
+        let raster = integer_raster(40, 40, 0.0, 255.0);
+        let params = CogParams {
+            tile_width: 16,
+            tile_height: 16,
+            overview_levels: 2,
+            format: SampleFormat::U8,
+            nodata: None,
+            palette: Some(palette.clone()),
+            ..CogParams::default()
+        };
+        let mut file = io::Cursor::new(Vec::new());
+        write_cog(&raster, &params, &mut file).unwrap();
+        let bytes = file.into_inner();
+
+        for (level, ifd) in ifd_chain(&bytes).iter().enumerate() {
+            assert_eq!(ifd.value(262), Some(3), "level {level} photometric");
+            let (ty, count, at) = ifd.entry(320).expect("ColorMap");
+            assert_eq!((ty, count), (3, 768), "level {level}");
+            let at = at as usize;
+            assert_eq!(u16_at(&bytes, at + 2 * 5), palette[5][0], "red");
+            assert_eq!(u16_at(&bytes, at + 2 * (256 + 5)), palette[5][1], "green");
+            assert_eq!(u16_at(&bytes, at + 2 * (512 + 5)), palette[5][2], "blue");
+        }
+        let reader = CogReader::open(bytes.as_slice()).unwrap();
+        assert_eq!(reader.levels().len(), 3);
+        for level in reader.levels() {
+            assert_eq!(level.palette(), Some(palette.as_slice()));
+        }
+        assert_eq!(
+            reader.read_window(0, 0, 0, 40, 40).unwrap().data(),
+            raster.data()
+        );
+
+        let tiled_params = CogParams {
+            overview_levels: 0,
+            ..params
+        };
+        let band = pattern_band(SampleFormat::U8, (40, 40), 3, None);
+        let mut file = io::Cursor::new(Vec::new());
+        write_cog_tiles(
+            40,
+            40,
+            1,
+            &tiled_params,
+            |_, tile_col, tile_row| {
+                typed_tile_bytes(
+                    std::slice::from_ref(&band),
+                    tile_col,
+                    tile_row,
+                    &tiled_params,
+                )
+            },
+            &mut file,
+        )
+        .unwrap();
+        let bytes = file.into_inner();
+        let reader = CogReader::open(bytes.as_slice()).unwrap();
+        assert_eq!(reader.levels()[0].palette(), Some(palette.as_slice()));
+        let read = reader.read_window_typed(0, 0, 0, 40, 40).unwrap();
+        assert_same_samples(&read[0], &band, "paletted u8");
+
+        let plain = write_cog_as(&raster, SampleFormat::U8, None);
+        let ifd = &ifd_chain(&plain)[0];
+        assert_eq!(ifd.value(262), Some(1), "min-is-black without a palette");
+        assert_eq!(ifd.entry(320), None);
+        let reader = CogReader::open(plain.as_slice()).unwrap();
+        assert_eq!(reader.levels()[0].palette(), None);
+    }
+
+    #[test]
+    fn a_palette_needs_one_u8_or_u16_band_and_an_entry_per_value() {
+        let raster = integer_raster(20, 20, 0.0, 100.0);
+        let with_palette = |format: SampleFormat| CogParams {
+            tile_width: 16,
+            tile_height: 16,
+            format,
+            nodata: None,
+            palette: Some(test_palette()),
+            ..CogParams::default()
+        };
+        for (format, needle) in [(SampleFormat::F32, "f32"), (SampleFormat::U16, "65536")] {
+            let err = write_cog(&raster, &with_palette(format), &mut Vec::<u8>::new())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+        let two = BandedRaster::new(vec![raster.clone(), raster]).unwrap();
+        let err = write_cog_bands(&two, &with_palette(SampleFormat::U8), &mut Vec::<u8>::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("one band"), "{err}");
     }
 }

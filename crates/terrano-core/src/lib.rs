@@ -26,14 +26,14 @@ pub use algebra::{BinaryOp, UnaryOp, reclassify};
 pub use banded::BandedRaster;
 pub use cog::{
     CogLevel, CogParams, CogReader, Overview, RangeRead, extract_tile, generate_overviews,
-    write_cog, write_cog_bands, write_cog_tiles,
+    typed_tile_bytes, write_cog, write_cog_bands, write_cog_tiles,
 };
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
 pub use error::Error;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
 pub use geotiff::{
-    GeoTiffMetadata, SampleFormat, read_geotiff, read_geotiff_bands, write_geotiff,
-    write_geotiff_bands,
+    GeoTiffMetadata, SampleFormat, SampleGrid, TypedBand, read_geotiff, read_geotiff_bands,
+    write_geotiff, write_geotiff_bands,
 };
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use polygonize::{RegionPolygon, polygonize};

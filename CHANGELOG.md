@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-26: `TypedBand` holds one band in its file's sample format: a
+  `SampleGrid<T>` plus an optional sentinel for each integer format, a
+  `SampleGrid<f32>` with NaN as absent, or a `Raster` for f64.
+  `TypedBand::is_absent` marks absent cells and `TypedBand::to_raster` widens
+  to f64 with absent cells as NaN, borrowing the `Raster` of an f64 band.
+  `CogReader::read_window_typed` reads a window without widening: integer
+  pixels outside the image, in tiles with no bytes and under a transparency
+  mask hold the GDAL_NODATA value, or 0 with none, and a declared float
+  nodata becomes NaN. An integer level with a mask and no GDAL_NODATA is an
+  error. `typed_tile_bytes` builds a `write_cog_tiles` tile from typed bands.
+- 2026-11-26: `CogLevel::palette` returns the TIFF ColorMap of a paletted
+  file, and `CogParams::palette` writes one with PhotometricInterpretation 3
+  on every level of a one-band u8 or u16 COG.
 - 2026-11-26: `CogLevel::sample_format`, `compression`, `predictor` and
   `nodata` return what a level's IFD declares, so a caller can print what
   `gdalinfo` prints.
@@ -19,6 +32,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-11-26: `CogParams` has a `palette` field, so a struct literal without
+  `..CogParams::default()` has to set it.
 - 2026-11-26: a `ContourLine` carries its `level_index` and its vertices as
   `ContourVertex` values: the cell the crossing starts from (`row`, `col`) and
   the fraction of the way to the next cell's center (`row_fraction` or

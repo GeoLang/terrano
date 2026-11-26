@@ -1,9 +1,10 @@
 // Comprehensive integration tests for terrano-core.
 
 use terrano_core::{
-    BandedRaster, BinaryOp, CogParams, CogReader, GeoTiffMetadata, Raster, SampleFormat, UnaryOp,
-    aspect, contours, fill_sinks, flow_accumulation, flow_direction, hillshade, read_geotiff_bands,
-    reclassify, slope, stream_order, write_cog, write_geotiff, write_geotiff_bands,
+    BandedRaster, BinaryOp, CogParams, CogReader, GeoTiffMetadata, Raster, SampleFormat, TypedBand,
+    UnaryOp, aspect, contours, fill_sinks, flow_accumulation, flow_direction, hillshade,
+    read_geotiff_bands, reclassify, slope, stream_order, write_cog, write_geotiff,
+    write_geotiff_bands,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -766,4 +767,61 @@ fn test_cog_levels_report_the_nodata_and_compression_terrano_wrote() {
     assert_eq!(base.compression(), 8);
     assert_eq!(base.predictor(), 1);
     assert_eq!(base.nodata(), Some(65535.0));
+}
+
+#[test]
+fn test_typed_reads_of_gdal_predictor_files_keep_the_file_type_and_its_values() {
+    for (cog, format) in [
+        (GDAL_LZW_INT16_PREDICTOR_2, SampleFormat::I16),
+        (GDAL_LZW_FLOAT32_PREDICTOR_3, SampleFormat::F32),
+    ] {
+        let reader = CogReader::open(cog).unwrap();
+        for (index, level) in reader.levels().iter().enumerate() {
+            let typed = reader
+                .read_window_typed(index, 0, 0, level.width, level.height)
+                .unwrap();
+            assert_eq!(typed.len(), 1);
+            assert_eq!(typed[0].format(), format);
+            let wide = reader
+                .read_window(index, 0, 0, level.width, level.height)
+                .unwrap();
+            assert_eq!(typed[0].to_raster().data(), wide.data(), "level {index}");
+        }
+    }
+
+    let reader = CogReader::open(GDAL_LZW_INT16_PREDICTOR_2).unwrap();
+    let typed = reader.read_window_typed(0, 0, 0, 48, 40).unwrap();
+    let TypedBand::I16 { samples, nodata } = &typed[0] else {
+        panic!("an int16 file reads as an I16 band");
+    };
+    assert_eq!(*nodata, None);
+    assert_eq!(samples.values()[0], 2360);
+    assert_eq!(samples.values()[5 * 48 + 17], 2234);
+}
+
+#[test]
+fn test_typed_read_of_a_gdal_byte_file_with_a_mask_and_no_nodata_is_an_error() {
+    let reader = CogReader::open(GDAL_LZW_BYTE_MASKED).unwrap();
+    let err = reader
+        .read_window_typed(0, 0, 0, 48, 40)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mask"), "{err}");
+    assert!(err.contains("GDAL_NODATA"), "{err}");
+}
+
+#[test]
+fn test_cog_levels_read_the_palette_gdal_wrote() {
+    // gdal writes each 8 bit colour table component times 257, on overviews too
+    let reader = CogReader::open(GDAL_LZW_BYTE_MASKED).unwrap();
+    assert_eq!(reader.levels().len(), 3);
+    for level in reader.levels() {
+        let palette = level.palette().expect("worldcover carries a colour table");
+        assert_eq!(palette.len(), 256);
+        assert_eq!(palette[0], [0, 0, 0]);
+        assert_eq!(palette[10], [0, 100 * 257, 0]);
+        assert_eq!(palette[20], [255 * 257, 187 * 257, 34 * 257]);
+        assert_eq!(palette[100], [250 * 257, 230 * 257, 160 * 257]);
+        assert_eq!(palette[255], [0, 0, 0]);
+    }
 }

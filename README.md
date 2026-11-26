@@ -25,7 +25,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Zonal statistics**: per-zone summary of one raster grouped by the labels of another
 - **GeoTIFF I/O**: read and write GeoTIFF rasters with origin, pixel size and EPSG code
 - **Multi-band rasters**: `BandedRaster` holds RGB/RGBA or any band set on one grid, written and read as a multi-band GeoTIFF in any `SampleFormat`
-- **Cloud Optimized GeoTIFF (COG)**: tiled writing with overview pyramids (raw or deflate), validated in CI against GDAL's `validate_cloud_optimized_geotiff.py` (full check, overviews asserted), and windowed reads through the `RangeRead` trait (`CogReader` fetches only the tiles a window touches, so an implementation backed by HTTP `Range` requests reads a remote file). Writes any `SampleFormat` (u8, i8, u16, i16, u32, i32, f32, f64) with the geo tags, GDAL_NODATA, and the IFD and tile ordering the COG spec calls for. Reads real-world single-band COGs: deflate or LZW, horizontal and floating-point predictors, integer and float sample types, GDAL nodata mapped to NaN. Multi-band COGs are pixel-interleaved through `write_cog_bands` and `CogReader::read_window_bands`. `write_cog_tiles` writes the same file one tile at a time from a callback that returns each tile's raw samples, coarsest level first, so an image larger than memory needs only one tile in memory at a time. The caller builds the overviews, and the output must be seekable because the IFDs are written last into space reserved at the start. The writer runs in the browser too, via `writeCog` and `writeCogBands` in terrano-wasm
+- **Cloud Optimized GeoTIFF (COG)**: tiled writing with overview pyramids (raw or deflate), validated in CI against GDAL's `validate_cloud_optimized_geotiff.py` (full check, overviews asserted), and windowed reads through the `RangeRead` trait (`CogReader` fetches only the tiles a window touches, so an implementation backed by HTTP `Range` requests reads a remote file). Writes any `SampleFormat` (u8, i8, u16, i16, u32, i32, f32, f64) with the geo tags, GDAL_NODATA, and the IFD and tile ordering the COG spec calls for. Reads real-world single-band COGs: deflate or LZW, horizontal and floating-point predictors, integer and float sample types. `read_window_bands` widens to f64 with GDAL nodata as NaN, and `read_window_typed` keeps the file's sample type. Reads and writes the TIFF ColorMap of a paletted u8 or u16 COG. Multi-band COGs are pixel-interleaved through `write_cog_bands` and `CogReader::read_window_bands`. `write_cog_tiles` writes the same file one tile at a time from a callback that returns each tile's raw samples, coarsest level first, so an image larger than memory needs only one tile in memory at a time. The caller builds the overviews, and the output must be seekable because the IFDs are written last into space reserved at the start. The writer runs in the browser too, via `writeCog` and `writeCogBands` in terrano-wasm
 - **GRIB2 and NetCDF**: `grib::scan_grib` lists every field of a GRIB2 file, numbered the way ecCodes numbers the fields of multi-field messages, with the regular lat/lon grid (template 3.0) parsed. `grib::decode_grib_field` decodes a simple-packed field to its values in file order, NaN at bitmap holes, and other packings return an error naming the template. GRIB edition 1 is refused. `netcdf::read_netcdf_metadata` and `netcdf::read_netcdf_values` read NetCDF classic and 64-bit offset files, not NetCDF-4: a whole variable or the slice left once leading dimensions are fixed at an index, record variables included, with CF scale, offset, `_FillValue` and `missing_value` applied.
 - **EO time-series**: `RasterStack` for multi-temporal analysis: composites (mean/median/min/max/standard deviation), linear trend fitting, change detection, anomaly z-scores, phenology metrics, normalized difference indices (NDVI, NDWI, etc.)
 - **Browser build**: `terrano-wasm` is a wasm-bindgen surface over terrano-core taking flat f64 buffers: `hillshade`, `slope`, `aspect`, `fillSinks`, `reclassify`, `applyUnary`, `applyBinary`, `normalizedDifference`, `contours`, `polygonize`, `rasterize`, `focalStats`, `zonalStats`, `writeCog` and `writeCogBands`. terrano-core depends only on thiserror, flate2 and weezl, so it builds for `wasm32-unknown-unknown` with no C toolchain
@@ -82,8 +82,8 @@ let params = CogParams {
 };
 ```
 
-Terrano holds every raster as f64 in memory, so writing a narrower format
-converts on the way out. Values round to the nearest whole number and clamp to
+A `Raster` holds f64, so `write_cog` and `write_cog_bands` convert to a
+narrower format on the way out. Values round to the nearest whole number and clamp to
 the format's range, so an out-of-range sample is pinned to the nearest end
 rather than wrapping. Overviews are averaged in f64 and only rounded when a
 tile is encoded, which is why a u32 pyramid does not overflow.
@@ -103,6 +103,21 @@ On integer formats a block average can round onto the
 nodata value, which turns a cell of real data into an absent one in that
 overview level. Pick a nodata at the edge of the range, not in the middle of
 the data.
+
+A `TypedBand` holds one band in its own sample format: u8 through i32 with an
+optional sentinel, f32 with NaN as absent, or an f64 `Raster`.
+`CogReader::read_window_typed` returns one per band without widening.
+Integer pixels outside the image, in tiles with no bytes and under a
+transparency mask hold the sentinel, or 0 when the file declares no nodata,
+as GDAL reads them. An integer file with a mask and no nodata is an error,
+because no value is left to mark the masked pixels. `typed_tile_bytes` turns
+typed bands into the tile bytes `write_cog_tiles` takes, padding with the
+sentinel, 0 or NaN.
+
+`CogParams::palette` takes 2^bits red, green and blue entries from 0 to 65535
+for a one-band u8 or u16 COG and writes them as a TIFF ColorMap with
+PhotometricInterpretation 3. GDAL scales an 8-bit colour table by 257 when it
+writes one. `CogLevel::palette` reads the ColorMap back.
 
 ## CLI
 

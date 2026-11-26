@@ -1,4 +1,5 @@
 use crate::{BandedRaster, Error, Raster};
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 /// GeoTIFF metadata for georeferencing.
@@ -108,39 +109,280 @@ impl SampleFormat {
         }
     }
 
-    /// Append one little-endian sample.
     pub fn encode(self, value: f64, out: &mut Vec<u8>) {
         let value = match self.integer_range() {
-            // a saturating cast, so NaN lands on 0
             Some((low, high)) => value.round().clamp(low, high),
             None => value,
         };
         match self {
-            SampleFormat::U8 => out.push(value as u8),
-            SampleFormat::I8 => out.extend_from_slice(&(value as i8).to_le_bytes()),
-            SampleFormat::U16 => out.extend_from_slice(&(value as u16).to_le_bytes()),
-            SampleFormat::I16 => out.extend_from_slice(&(value as i16).to_le_bytes()),
-            SampleFormat::U32 => out.extend_from_slice(&(value as u32).to_le_bytes()),
-            SampleFormat::I32 => out.extend_from_slice(&(value as i32).to_le_bytes()),
-            SampleFormat::F32 => out.extend_from_slice(&(value as f32).to_le_bytes()),
-            SampleFormat::F64 => out.extend_from_slice(&value.to_le_bytes()),
+            SampleFormat::U8 => u8::from_f64(value).push_le(out),
+            SampleFormat::I8 => i8::from_f64(value).push_le(out),
+            SampleFormat::U16 => u16::from_f64(value).push_le(out),
+            SampleFormat::I16 => i16::from_f64(value).push_le(out),
+            SampleFormat::U32 => u32::from_f64(value).push_le(out),
+            SampleFormat::I32 => i32::from_f64(value).push_le(out),
+            SampleFormat::F32 => f32::from_f64(value).push_le(out),
+            SampleFormat::F64 => value.push_le(out),
         }
     }
 
-    /// Widen one little-endian sample from the start of `bytes`.
     pub fn decode(self, bytes: &[u8]) -> f64 {
-        let two = || u16::from_le_bytes(bytes[..2].try_into().unwrap());
-        let four = || u32::from_le_bytes(bytes[..4].try_into().unwrap());
         match self {
-            SampleFormat::U8 => f64::from(bytes[0]),
-            SampleFormat::I8 => f64::from(bytes[0] as i8),
-            SampleFormat::U16 => f64::from(two()),
-            SampleFormat::I16 => f64::from(two() as i16),
-            SampleFormat::U32 => f64::from(four()),
-            SampleFormat::I32 => f64::from(four() as i32),
-            SampleFormat::F32 => f64::from(f32::from_bits(four())),
-            SampleFormat::F64 => f64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            SampleFormat::U8 => u8::from_le_slice(bytes).to_f64(),
+            SampleFormat::I8 => i8::from_le_slice(bytes).to_f64(),
+            SampleFormat::U16 => u16::from_le_slice(bytes).to_f64(),
+            SampleFormat::I16 => i16::from_le_slice(bytes).to_f64(),
+            SampleFormat::U32 => u32::from_le_slice(bytes).to_f64(),
+            SampleFormat::I32 => i32::from_le_slice(bytes).to_f64(),
+            SampleFormat::F32 => f32::from_le_slice(bytes).to_f64(),
+            SampleFormat::F64 => f64::from_le_slice(bytes),
         }
+    }
+}
+
+pub(crate) trait Sample: Copy + PartialEq {
+    const FORMAT: SampleFormat;
+    fn from_le_slice(bytes: &[u8]) -> Self;
+    fn push_le(self, out: &mut Vec<u8>);
+    fn from_f64(value: f64) -> Self;
+    fn to_f64(self) -> f64;
+}
+
+macro_rules! impl_sample {
+    ($($sample:ty => $format:ident),*) => {$(
+        impl Sample for $sample {
+            const FORMAT: SampleFormat = SampleFormat::$format;
+
+            fn from_le_slice(bytes: &[u8]) -> Self {
+                Self::from_le_bytes(bytes[..size_of::<Self>()].try_into().unwrap())
+            }
+
+            fn push_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+
+            fn from_f64(value: f64) -> Self {
+                // rust float to integer casts saturate at the type's range and send NaN to 0
+                value as Self
+            }
+
+            fn to_f64(self) -> f64 {
+                f64::from(self)
+            }
+        }
+    )*};
+}
+
+impl_sample!(u8 => U8, i8 => I8, u16 => U16, i16 => I16, u32 => U32, i32 => I32, f32 => F32);
+
+impl Sample for f64 {
+    const FORMAT: SampleFormat = SampleFormat::F64;
+
+    fn from_le_slice(bytes: &[u8]) -> Self {
+        Self::from_le_bytes(bytes[..8].try_into().unwrap())
+    }
+
+    fn push_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+
+    fn from_f64(value: f64) -> Self {
+        value
+    }
+
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SampleGrid<T> {
+    width: usize,
+    height: usize,
+    cell_size: f64,
+    values: Vec<T>,
+}
+
+impl<T> SampleGrid<T> {
+    pub fn new(width: usize, height: usize, cell_size: f64, values: Vec<T>) -> Result<Self, Error> {
+        if values.len() != width * height {
+            return Err(Error::DimensionMismatch {
+                expected: width * height,
+                got: values.len(),
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            cell_size,
+            values,
+        })
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn cell_size(&self) -> f64 {
+        self.cell_size
+    }
+
+    pub fn values(&self) -> &[T] {
+        &self.values
+    }
+
+    pub fn into_values(self) -> Vec<T> {
+        self.values
+    }
+}
+
+fn widened<T: Sample>(samples: &SampleGrid<T>, nodata: Option<T>) -> Raster {
+    let data = samples
+        .values
+        .iter()
+        .map(|&value| {
+            if Some(value) == nodata {
+                f64::NAN
+            } else {
+                value.to_f64()
+            }
+        })
+        .collect();
+    Raster::from_vec(
+        samples.width,
+        samples.height,
+        data,
+        samples.cell_size,
+        f64::NAN,
+    )
+    .expect("SampleGrid::new checks the value count")
+}
+
+#[derive(Debug, Clone)]
+pub enum TypedBand {
+    U8 {
+        samples: SampleGrid<u8>,
+        nodata: Option<u8>,
+    },
+    I8 {
+        samples: SampleGrid<i8>,
+        nodata: Option<i8>,
+    },
+    U16 {
+        samples: SampleGrid<u16>,
+        nodata: Option<u16>,
+    },
+    I16 {
+        samples: SampleGrid<i16>,
+        nodata: Option<i16>,
+    },
+    U32 {
+        samples: SampleGrid<u32>,
+        nodata: Option<u32>,
+    },
+    I32 {
+        samples: SampleGrid<i32>,
+        nodata: Option<i32>,
+    },
+    F32(SampleGrid<f32>),
+    F64(Raster),
+}
+
+macro_rules! match_band {
+    ($band:expr, $samples:pat, $nodata:pat => $integer:expr, $floats:pat => $float32:expr, $raster:pat => $float64:expr) => {
+        match $band {
+            TypedBand::U8 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $integer,
+            TypedBand::I8 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $integer,
+            TypedBand::U16 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $integer,
+            TypedBand::I16 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $integer,
+            TypedBand::U32 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $integer,
+            TypedBand::I32 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $integer,
+            TypedBand::F32($floats) => $float32,
+            TypedBand::F64($raster) => $float64,
+        }
+    };
+}
+
+impl TypedBand {
+    pub fn format(&self) -> SampleFormat {
+        match self {
+            TypedBand::U8 { .. } => SampleFormat::U8,
+            TypedBand::I8 { .. } => SampleFormat::I8,
+            TypedBand::U16 { .. } => SampleFormat::U16,
+            TypedBand::I16 { .. } => SampleFormat::I16,
+            TypedBand::U32 { .. } => SampleFormat::U32,
+            TypedBand::I32 { .. } => SampleFormat::I32,
+            TypedBand::F32(_) => SampleFormat::F32,
+            TypedBand::F64(_) => SampleFormat::F64,
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        match_band!(self, samples, _ => samples.width, floats => floats.width, raster => raster.width())
+    }
+
+    pub fn height(&self) -> usize {
+        match_band!(self, samples, _ => samples.height, floats => floats.height, raster => raster.height())
+    }
+
+    pub fn cell_size(&self) -> f64 {
+        match_band!(self, samples, _ => samples.cell_size, floats => floats.cell_size, raster => raster.cell_size)
+    }
+
+    pub fn integer_nodata(&self) -> Option<f64> {
+        match_band!(self, _, nodata => nodata.map(Sample::to_f64), _ => None, _ => None)
+    }
+
+    pub fn is_absent(&self, index: usize) -> bool {
+        match_band!(
+            self,
+            samples,
+            nodata => *nodata == Some(samples.values[index]),
+            floats => floats.values[index].is_nan(),
+            raster => raster.is_nodata(raster.data()[index])
+        )
+    }
+
+    pub fn to_raster(&self) -> Cow<'_, Raster> {
+        match_band!(
+            self,
+            samples,
+            nodata => Cow::Owned(widened(samples, *nodata)),
+            floats => Cow::Owned(widened(floats, None)),
+            raster => Cow::Borrowed(raster)
+        )
+    }
+
+    pub(crate) fn push_le_bytes(&self, index: usize, out: &mut Vec<u8>) {
+        match_band!(
+            self,
+            samples,
+            _ => samples.values[index].push_le(out),
+            floats => floats.values[index].push_le(out),
+            raster => raster.data()[index].push_le(out)
+        )
     }
 }
 
@@ -1135,5 +1377,41 @@ mod tests {
                 assert_eq!(read.get(row, col), Some(values[row * 3 + col]));
             }
         }
+    }
+
+    #[test]
+    fn typed_bands_widen_their_sentinel_to_nan_and_lend_f64_rasters() {
+        let band = TypedBand::I16 {
+            samples: SampleGrid::new(2, 2, 10.0, vec![-5, 7, -32768, 0]).unwrap(),
+            nodata: Some(-32768),
+        };
+        let raster = band.to_raster();
+        assert!(matches!(raster, Cow::Owned(_)));
+        assert_eq!(&raster.data()[..2], &[-5.0, 7.0]);
+        assert!(raster.data()[2].is_nan());
+        assert_eq!(raster.data()[3], 0.0);
+        assert_eq!(raster.cell_size, 10.0);
+        assert!(band.is_absent(2));
+        assert!(!band.is_absent(3));
+        assert_eq!(band.integer_nodata(), Some(-32768.0));
+
+        let unmarked = TypedBand::U8 {
+            samples: SampleGrid::new(1, 1, 1.0, vec![0]).unwrap(),
+            nodata: None,
+        };
+        assert!(!unmarked.is_absent(0));
+        assert_eq!(unmarked.to_raster().data(), &[0.0]);
+
+        let floats = TypedBand::F32(SampleGrid::new(2, 1, 1.0, vec![1.25, f32::NAN]).unwrap());
+        assert_eq!(floats.to_raster().data()[0], 1.25);
+        assert!(floats.is_absent(1));
+
+        let wide = Raster::from_vec(2, 1, vec![1.5, f64::NAN], 1.0, f64::NAN).unwrap();
+        let band = TypedBand::F64(wide);
+        assert!(matches!(band.to_raster(), Cow::Borrowed(_)));
+        assert!(band.is_absent(1));
+        assert_eq!(band.format(), SampleFormat::F64);
+
+        assert!(SampleGrid::new(2, 2, 1.0, vec![0u8; 3]).is_err());
     }
 }
