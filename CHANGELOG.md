@@ -42,6 +42,20 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-11-26: `fill_sinks` raises a filled or flat cell to `f64::next_up` of
+  the cell it spills into (Barnes, Lehman and Mulla's epsilon priority flood)
+  instead of to the same level, so `flow_direction` gives it a direction and
+  accumulation runs through lakes to their outlet. Cells next to nodata are
+  outlets like the raster edge. `flow_accumulation` passes each cell's count
+  to its receiver in topological order, linear in cells where it used to walk
+  every cell's whole path to the outlet. `stream_order` raises the order by one
+  only where two or more tributaries share the highest incoming order, so
+  tributaries of order 1, 1 and 2 give 2 whatever order they arrive in. When
+  every downhill slope from a cell rounds to 0, as on a filled flat at 0.0,
+  `flow_direction` picks the neighbour with the steepest fall by comparing
+  falls times distances, so sea-level flats drain too. The minimum Rust version
+  is 1.86, for `f64::next_up`.
+
 - 2026-11-26: `contours` computes each level as `base + index * interval`
   instead of adding the interval up from the window's lowest level, so two
   windows of one raster get the same level, and a crossing on a cell edge two

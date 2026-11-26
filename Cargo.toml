@@ -9,7 +9,7 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/GeoLang/terrano"
 authors = ["GeoLang <tiletopia@proton.me>"]
 description = "Terrain analysis — hillshade, slope, aspect, and contours"
-rust-version = "1.85"
+rust-version = "1.86"
 
 [workspace.dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

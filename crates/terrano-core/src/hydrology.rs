@@ -30,6 +30,9 @@ pub fn flow_direction(dem: &Raster) -> Raster {
 
             let mut max_drop = 0.0;
             let mut best_dir = 0.0;
+            let mut steepest_fall = 0.0;
+            let mut steepest_fall_distance = 1.0;
+            let mut steepest_fall_dir = 0.0;
 
             for d in 0..8 {
                 let nr = row as i32 + dr[d];
@@ -41,11 +44,21 @@ pub fn flow_direction(dem: &Raster) -> Raster {
                 if dem.is_nodata(neighbor) {
                     continue;
                 }
-                let drop = (center - neighbor) / dist[d];
+                let fall = center - neighbor;
+                let drop = fall / dist[d];
                 if drop > max_drop {
                     max_drop = drop;
                     best_dir = codes[d];
                 }
+                if fall * steepest_fall_distance > steepest_fall * dist[d] {
+                    steepest_fall = fall;
+                    steepest_fall_distance = dist[d];
+                    steepest_fall_dir = codes[d];
+                }
+            }
+            // f64 division rounds the subnormal falls fill_sinks leaves near 0.0 to a drop of 0
+            if best_dir == 0.0 {
+                best_dir = steepest_fall_dir;
             }
             result.set(row, col, best_dir);
         }
@@ -53,21 +66,50 @@ pub fn flow_direction(dem: &Raster) -> Raster {
     result
 }
 
+pub(crate) fn downstream_index(flow_dir: &Raster, index: usize) -> Option<usize> {
+    let dr: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
+    let dc: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1];
+    let codes: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+
+    let dir = flow_dir.data()[index];
+    if flow_dir.is_nodata(dir) {
+        return None;
+    }
+    let d = codes.iter().position(|code| (dir - code).abs() < 0.5)?;
+    let w = flow_dir.width();
+    let nr = (index / w) as i32 + dr[d];
+    let nc = (index % w) as i32 + dc[d];
+    if nr < 0 || nr >= flow_dir.height() as i32 || nc < 0 || nc >= w as i32 {
+        return None;
+    }
+    Some(nr as usize * w + nc as usize)
+}
+
 /// Compute flow accumulation from a D8 flow direction raster.
 /// Each cell's value represents the number of upstream cells that flow into it.
 pub fn flow_accumulation(flow_dir: &Raster) -> Raster {
     let w = flow_dir.width();
     let h = flow_dir.height();
-    let mut accum = vec![0u32; w * h];
-    let mut visited = vec![false; w * h];
+    let downstream: Vec<Option<usize>> = (0..w * h)
+        .map(|index| downstream_index(flow_dir, index))
+        .collect();
 
-    // Trace flow for each cell
-    for row in 0..h {
-        for col in 0..w {
-            if visited[row * w + col] {
-                continue;
-            }
-            trace_flow(flow_dir, &mut accum, &mut visited, row, col, w, h);
+    let mut pending_inflows = vec![0u32; w * h];
+    for &receiver in downstream.iter().flatten() {
+        pending_inflows[receiver] += 1;
+    }
+    let mut complete_cells: Vec<usize> = (0..w * h)
+        .filter(|&index| pending_inflows[index] == 0)
+        .collect();
+    let mut accum = vec![0u32; w * h];
+    while let Some(index) = complete_cells.pop() {
+        let Some(receiver) = downstream[index] else {
+            continue;
+        };
+        accum[receiver] += accum[index] + 1;
+        pending_inflows[receiver] -= 1;
+        if pending_inflows[receiver] == 0 {
+            complete_cells.push(receiver);
         }
     }
 
@@ -82,94 +124,6 @@ pub fn flow_accumulation(flow_dir: &Raster) -> Raster {
         }
     }
     result
-}
-
-fn trace_flow(
-    flow_dir: &Raster,
-    accum: &mut [u32],
-    visited: &mut [bool],
-    start_row: usize,
-    start_col: usize,
-    w: usize,
-    h: usize,
-) {
-    let dr: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
-    let dc: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1];
-    let codes: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
-
-    let mut path = Vec::new();
-    let mut row = start_row;
-    let mut col = start_col;
-
-    // Follow flow downstream, collecting path
-    loop {
-        let idx = row * w + col;
-        if visited[idx] {
-            // Already counted, just add our path contribution downstream
-            break;
-        }
-        path.push((row, col));
-        visited[idx] = true;
-
-        let dir = flow_dir.get(row, col).unwrap();
-        if flow_dir.is_nodata(dir) || dir == 0.0 {
-            break; // Pit or edge
-        }
-
-        // Find which neighbor this direction points to
-        let mut found = false;
-        for d in 0..8 {
-            if (dir - codes[d]).abs() < 0.5 {
-                let nr = row as i32 + dr[d];
-                let nc = col as i32 + dc[d];
-                if nr >= 0 && nr < h as i32 && nc >= 0 && nc < w as i32 {
-                    row = nr as usize;
-                    col = nc as usize;
-                    found = true;
-                }
-                break;
-            }
-        }
-        if !found {
-            break;
-        }
-    }
-
-    // Add accumulation from this path
-    // Each cell in the path contributes 1 to all downstream cells
-    for &(r, c) in &path {
-        // Trace downstream from this cell and add 1
-        let mut cr = r;
-        let mut cc = c;
-        // The cell itself gets counted by upstream cells flowing into it
-        loop {
-            let dir = flow_dir.get(cr, cc).unwrap();
-            if flow_dir.is_nodata(dir) || dir == 0.0 {
-                break;
-            }
-            let mut moved = false;
-            for d in 0..8 {
-                if (dir - codes[d]).abs() < 0.5 {
-                    let nr = cr as i32 + dr[d];
-                    let nc = cc as i32 + dc[d];
-                    if nr >= 0 && nr < h as i32 && nc >= 0 && nc < w as i32 {
-                        cr = nr as usize;
-                        cc = nc as usize;
-                        accum[cr * w + cc] += 1;
-                        moved = true;
-                    }
-                    break;
-                }
-            }
-            if !moved {
-                break;
-            }
-            // Prevent infinite loops
-            if cr == r && cc == c {
-                break;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

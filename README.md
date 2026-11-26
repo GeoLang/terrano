@@ -16,7 +16,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Flow direction**: D8 flow direction from a DEM
 - **Flow accumulation**: count of upstream cells draining into each cell
 - **Stream ordering**: Strahler order for cells above a flow accumulation threshold
-- **Sink filling**: `fill_sinks` raises depressions so every cell drains to an edge
+- **Sink filling**: `fill_sinks` raises depressions and flats one `f64` step per cell above the cell they spill into, so `flow_direction` gives every cell a downhill neighbour toward the raster edge or a nodata cell
 - **Map algebra**: unary (add, multiply, sqrt, abs, log) and binary (add, subtract, multiply, divide, min, max) operations
 - **Reclassification**: value ranges mapped to class values
 - **Polygonize**: connected runs of equal cells traced as polygon rings with holes, for a classified raster
@@ -34,8 +34,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 
 ```rust
 use terrano_core::{
-    Raster, slope, hillshade, aspect, contours, polygonize, reclassify, flow_direction,
-    flow_accumulation, watershed, viewshed, read_geotiff, write_geotiff,
+    Raster, slope, hillshade, aspect, contours, polygonize, reclassify, fill_sinks,
+    flow_direction, flow_accumulation, watershed, viewshed, read_geotiff, write_geotiff,
 };
 
 // Read a DEM from bytes
@@ -54,7 +54,7 @@ let lines = contours(&dem, 10.0, 0.0);
 let regions = polygonize(&reclassify(&dem, &[(0.0, 500.0, 1.0), (500.0, 2000.0, 2.0)]));
 
 // Hydrology
-let flow_dir = flow_direction(&dem);
+let flow_dir = flow_direction(&fill_sinks(&dem));
 let accumulation = flow_accumulation(&flow_dir);
 let basins = watershed(&flow_dir);
 

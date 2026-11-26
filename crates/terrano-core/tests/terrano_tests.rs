@@ -2,8 +2,8 @@
 
 use terrano_core::{
     BandedRaster, BinaryOp, CogReader, GeoTiffMetadata, Raster, SampleFormat, UnaryOp, aspect,
-    contours, flow_accumulation, flow_direction, hillshade, read_geotiff_bands, reclassify, slope,
-    write_geotiff, write_geotiff_bands,
+    contours, fill_sinks, flow_accumulation, flow_direction, hillshade, read_geotiff_bands,
+    reclassify, slope, stream_order, write_geotiff, write_geotiff_bands,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -326,6 +326,170 @@ fn test_flow_accumulation_basic() {
             }
         }
     }
+}
+
+#[test]
+fn test_filled_depression_drains_to_its_outlet() {
+    // a rim at 10 with an outlet at 2 on the bottom edge, a ring at 3 inside it and a pit at 1 in the middle
+    let size = 7;
+    let mut data = vec![10.0; size * size];
+    for row in 1..6 {
+        for col in 1..6 {
+            data[row * size + col] = 3.0;
+        }
+    }
+    for row in 2..5 {
+        for col in 2..5 {
+            data[row * size + col] = 1.0;
+        }
+    }
+    let outlet = (6, 3);
+    data[outlet.0 * size + outlet.1] = 2.0;
+    let dem = Raster::from_vec(size, size, data, 30.0, -9999.0).unwrap();
+
+    let filled = fill_sinks(&dem);
+    for row in 2..5 {
+        for col in 2..5 {
+            let level = filled.get(row, col).unwrap();
+            assert!(
+                level > 3.0 && level < 3.0 + 1e-9,
+                "({row},{col}) at {level}"
+            );
+        }
+    }
+
+    let directions = flow_direction(&filled);
+    for row in 0..size {
+        for col in 0..size {
+            if (row, col) != outlet {
+                assert_ne!(directions.get(row, col).unwrap(), 0.0, "({row},{col})");
+            }
+        }
+    }
+    assert_eq!(directions.get(outlet.0, outlet.1).unwrap(), 0.0);
+
+    let accumulation = flow_accumulation(&directions);
+    assert_eq!(
+        accumulation.get(outlet.0, outlet.1).unwrap(),
+        (size * size - 1) as f64
+    );
+}
+
+#[test]
+fn test_sea_level_flat_drains_to_its_outlet() {
+    // a flat at 0.0 inside a rim at 10, meeting the bottom edge at one cell
+    let size = 7;
+    let mut data = vec![10.0; size * size];
+    for row in 1..6 {
+        for col in 1..6 {
+            data[row * size + col] = 0.0;
+        }
+    }
+    let outlet = (6, 3);
+    data[outlet.0 * size + outlet.1] = 0.0;
+    let dem = Raster::from_vec(size, size, data, 30.0, -9999.0).unwrap();
+
+    let filled = fill_sinks(&dem);
+    for row in 1..6 {
+        for col in 1..6 {
+            let level = filled.get(row, col).unwrap();
+            assert!(
+                level > 0.0 && level < f64::MIN_POSITIVE,
+                "({row},{col}) at {level}"
+            );
+        }
+    }
+
+    let directions = flow_direction(&filled);
+    for row in 0..size {
+        for col in 0..size {
+            if (row, col) != outlet {
+                assert_ne!(directions.get(row, col).unwrap(), 0.0, "({row},{col})");
+            }
+        }
+    }
+    assert_eq!(directions.get(outlet.0, outlet.1).unwrap(), 0.0);
+
+    let accumulation = flow_accumulation(&directions);
+    assert_eq!(
+        accumulation.get(outlet.0, outlet.1).unwrap(),
+        (size * size - 1) as f64
+    );
+}
+
+#[test]
+fn test_flow_accumulation_counts_a_valley() {
+    // walls fall 10 per cell toward the middle column, the floor falls 1 per row toward the bottom edge
+    let half = 400;
+    let width = 2 * half + 1;
+    let height = 600;
+    let mut data = Vec::with_capacity(width * height);
+    for row in 0..height {
+        for col in 0..width {
+            data.push(10.0 * col.abs_diff(half) as f64 + (height - 1 - row) as f64);
+        }
+    }
+    let dem = Raster::from_vec(width, height, data, 1.0, -9999.0).unwrap();
+    let accumulation = flow_accumulation(&flow_direction(&dem));
+    for row in 0..height {
+        for col in 0..width {
+            let expected = if col == half {
+                (row + 1) * (width - 1) + row
+            } else {
+                half - col.abs_diff(half)
+            };
+            assert_eq!(
+                accumulation.get(row, col).unwrap(),
+                expected as f64,
+                "({row},{col})"
+            );
+        }
+    }
+}
+
+fn strahler_orders(width: usize, height: usize, directions: &[(usize, usize, f64)]) -> Raster {
+    let mut flow_dir = Raster::new(width, height, 1.0, -9999.0);
+    for &(row, col, code) in directions {
+        flow_dir.set(row, col, code);
+    }
+    stream_order(&flow_accumulation(&flow_dir), &flow_dir, 0.0)
+}
+
+#[test]
+fn test_stream_order_rises_only_where_the_highest_orders_meet() {
+    // two headwaters make an order 2 at (1, 1), which meets two more headwaters at (1, 2)
+    let one_one_two = strahler_orders(
+        4,
+        3,
+        &[
+            (0, 0, 2.0),
+            (2, 0, 128.0),
+            (1, 1, 1.0),
+            (0, 1, 2.0),
+            (0, 3, 8.0),
+            (1, 2, 0.0),
+        ],
+    );
+    assert_eq!(one_one_two.get(1, 1).unwrap(), 2.0);
+    assert_eq!(one_one_two.get(1, 2).unwrap(), 2.0);
+
+    // two order 2 streams, each from two headwaters, meet at (2, 2)
+    let two_two = strahler_orders(
+        5,
+        3,
+        &[
+            (0, 0, 2.0),
+            (0, 1, 4.0),
+            (1, 1, 2.0),
+            (0, 3, 4.0),
+            (0, 4, 8.0),
+            (1, 3, 8.0),
+            (2, 2, 0.0),
+        ],
+    );
+    assert_eq!(two_two.get(1, 1).unwrap(), 2.0);
+    assert_eq!(two_two.get(1, 3).unwrap(), 2.0);
+    assert_eq!(two_two.get(2, 2).unwrap(), 3.0);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

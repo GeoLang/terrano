@@ -269,14 +269,8 @@ fn connect_segments(
     lines
 }
 
-/// Fill sinks (depressions) in a DEM using a priority-flood algorithm.
-///
-/// This is a prerequisite for hydrological analysis — removes local minima
-/// so that every cell can drain to the edge of the raster.
-///
-/// Based on Wang & Liu (2006) "An efficient method for identifying and filling
-/// surface depressions in digital elevation models".
 pub fn fill_sinks(dem: &Raster) -> Raster {
+    // barnes, lehman and mulla 2014 priority-flood, epsilon variant
     use std::cmp::Ordering;
     use std::collections::BinaryHeap;
 
@@ -313,27 +307,36 @@ pub fn fill_sinks(dem: &Raster) -> Raster {
 
     let mut heap = BinaryHeap::new();
 
-    // Initialize: add all edge cells to the priority queue
-    for row in 0..h {
-        for col in 0..w {
-            let is_edge = row == 0 || row == h - 1 || col == 0 || col == w - 1;
-            if is_edge {
-                let val = dem.get(row, col).unwrap();
-                if !dem.is_nodata(val) {
-                    heap.push(Cell {
-                        elevation: val,
-                        row,
-                        col,
-                    });
-                    in_queue[row * w + col] = true;
-                }
-            }
-        }
-    }
-
     // 8-connected neighbors
     let dr: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
     let dc: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1];
+
+    // Initialize: cells on the edge or next to nodata are outlets
+    for row in 0..h {
+        for col in 0..w {
+            let val = dem.get(row, col).unwrap();
+            if dem.is_nodata(val) {
+                continue;
+            }
+            let is_outlet = (0..8).any(|d| {
+                let nr = row as i32 + dr[d];
+                let nc = col as i32 + dc[d];
+                nr < 0
+                    || nr >= h as i32
+                    || nc < 0
+                    || nc >= w as i32
+                    || dem.is_nodata(dem.get(nr as usize, nc as usize).unwrap())
+            });
+            if is_outlet {
+                heap.push(Cell {
+                    elevation: val,
+                    row,
+                    col,
+                });
+                in_queue[row * w + col] = true;
+            }
+        }
+    }
 
     // Process cells in elevation order
     while let Some(cell) = heap.pop() {
@@ -360,8 +363,12 @@ pub fn fill_sinks(dem: &Raster) -> Raster {
                 continue;
             }
 
-            // If neighbor is lower than current cell, raise it (fill the sink)
-            let filled_val = neighbor_val.max(cell.elevation);
+            // flow_direction gives cells with no strictly lower neighbour no direction
+            let filled_val = if neighbor_val <= cell.elevation {
+                cell.elevation.next_up()
+            } else {
+                neighbor_val
+            };
             output.set(nr, nc, filled_val);
 
             heap.push(Cell {
@@ -565,15 +572,47 @@ mod tests {
 
     #[test]
     fn test_fill_sinks_flat() {
-        // Already flat — no sinks to fill
         let data = vec![5.0; 25];
         let dem = Raster::from_vec(5, 5, data, 1.0, -9999.0).unwrap();
         let filled = fill_sinks(&dem);
         for row in 0..5 {
             for col in 0..5 {
-                assert_eq!(filled.get(row, col).unwrap(), 5.0);
+                let level = filled.get(row, col).unwrap();
+                let is_edge = row == 0 || row == 4 || col == 0 || col == 4;
+                if is_edge {
+                    assert_eq!(level, 5.0, "edge ({row},{col})");
+                } else {
+                    assert!(
+                        level > 5.0 && level < 5.0 + 1e-12,
+                        "({row},{col}) at {level}"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn test_fill_sinks_drains_into_nodata() {
+        // a ring at 3 around a nodata hole, inside a rim at 10
+        #[rustfmt::skip]
+        let data = vec![
+            10.0, 10.0,    10.0, 10.0, 10.0,
+            10.0,  3.0,     3.0,  3.0, 10.0,
+            10.0,  3.0, -9999.0,  3.0, 10.0,
+            10.0,  3.0,     3.0,  3.0, 10.0,
+            10.0, 10.0,    10.0, 10.0, 10.0,
+        ];
+        let dem = Raster::from_vec(5, 5, data, 1.0, -9999.0).unwrap();
+        let filled = fill_sinks(&dem);
+        for row in 1..4 {
+            for col in 1..4 {
+                if (row, col) == (2, 2) {
+                    continue;
+                }
+                assert_eq!(filled.get(row, col).unwrap(), 3.0, "({row},{col})");
+            }
+        }
+        assert_eq!(filled.get(2, 2).unwrap(), -9999.0);
     }
 
     #[test]
@@ -592,10 +631,13 @@ mod tests {
         let dem = Raster::from_vec(5, 5, data, 1.0, -9999.0).unwrap();
         let filled = fill_sinks(&dem);
 
-        // The center pit should be raised to 5.0 (level of surrounding cells)
+        // The center pit is raised just above 5.0 (level of surrounding cells)
         // since water can now drain out through the 3.0 outlet at bottom
         let center = filled.get(2, 2).unwrap();
-        assert_eq!(center, 5.0, "pit should be filled to 5.0, got {center}");
+        assert!(
+            center > 5.0 && center < 5.0 + 1e-12,
+            "pit should be filled to just above 5.0, got {center}"
+        );
 
         // Edge cells should remain unchanged
         assert_eq!(filled.get(0, 0).unwrap(), 10.0);
