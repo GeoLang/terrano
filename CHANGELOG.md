@@ -13,10 +13,37 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-11-26: `grib::scan_grib` returns a `GribField` per field instead of a
+  `GribMessage` per message, so a message holding several fields lists each,
+  numbered as ecCodes numbers them, and `decode_grib_message` is
+  `decode_grib_field`, returning the values in file order as a `Vec<f64>`.
+  `GridDefinition` holds the template, the point count and a `LatLonGrid` for a
+  regular template 3.0 grid. `ProductDefinition::forecast_time` is signed and
+  `level_value` is `None` where the file marks it missing. A GRIB edition 1
+  message is an error instead of being skipped.
+- 2026-11-26: `netcdf::read_netcdf_variable` is replaced by
+  `netcdf::read_netcdf_values`, which reads a whole variable or, given indices
+  for its leading dimensions, one slice of it, as a `Vec<f64>` with CF packing
+  applied. `NetCdfMetadata` carries the record count, `Variable::is_record`
+  marks variables on the unlimited dimension, and `AttributeValue::Byte` holds
+  `i8`.
 - 2026-11-04: CI and the release workflow call the reusable workflows in
   `GeoLang/.github`. The `terrano-<target>.tar.gz` archives are unchanged.
 
 ### Fixed
+
+- 2026-11-26: the GRIB2 reader reads real files. The grid definition section
+  was read three octets off and refused any 72-byte template 3.0 section, signed
+  values (scales, first and last latitude and longitude, forecast time, level
+  scale) are read as sign and magnitude instead of two's complement, and a
+  bitmap marks points with no value as NaN, indicator 254 reusing the previous
+  field's bitmap.
+- 2026-11-26: the NetCDF reader places record variables by the record count
+  and the padded record size instead of reading the unlimited dimension as
+  length zero and underflowing, reads `missing_value` as well as `_FillValue`,
+  compares them exactly, reads NC_BYTE as signed and returns an error for an
+  unknown type or dimension id instead of guessing. A cell size guessed from
+  the coordinate units, 1.0 when none matched, is no longer returned.
 
 - 2026-11-05: `CogReader` sizes an overview with no ModelPixelScale tag from the
   ratio of its dimensions to the full image, so `select_level` picks GDAL

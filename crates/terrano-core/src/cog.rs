@@ -1869,8 +1869,10 @@ mod tests {
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         assert_eq!(reader.levels().len(), 2);
         let window = reader.read_window(1, 0, 0, 32, 32).unwrap();
-        for i in 0..32 * 32 {
-            assert!((window.data()[i] - overviews[0].data[i]).abs() < 1e-12);
+        assert_eq!(window.data().len(), 32 * 32);
+        assert_eq!(overviews[0].data.len(), 32 * 32);
+        for (read, generated) in window.data().iter().zip(&overviews[0].data) {
+            assert!((read - generated).abs() < 1e-12);
         }
     }
 
