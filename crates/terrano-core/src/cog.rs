@@ -4,7 +4,7 @@
 //! the start of the file, and reads them back windowed: [`CogReader`] over
 //! a [`RangeRead`] source fetches only the tiles a window touches, so a
 //! `Range`-request http transport streams remote files without downloading
-//! them. The read side covers real-world cogs: uncompressed or deflate
+//! them. The read side covers real-world cogs: uncompressed, lzw or deflate
 //! tiles, horizontal and floating-point predictors, integer and float
 //! sample types (decoded to f64, nodata mapped to NaN). The writer covers
 //! the same sample types through [`CogParams::format`], raw or deflate, and
@@ -1027,6 +1027,9 @@ fn attach_masks(levels: &mut [CogLevel], masks: Vec<TransparencyMask>) -> Result
 fn decompressed_tile(compression: u16, bytes: Vec<u8>, expected: usize) -> Result<Vec<u8>, Error> {
     let raw = match compression {
         1 => bytes,
+        5 => weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+            .decode(&bytes)
+            .map_err(|error| Error::Format(format!("lzw tile: {error}")))?,
         8 => {
             use std::io::Read;
             let mut out = Vec::with_capacity(expected);
@@ -1482,9 +1485,10 @@ fn parse_ifd<R: RangeRead>(
             "not a tiled tiff, stripped files are read whole via read_geotiff".into(),
         ));
     }
-    if compression != 1 && compression != 8 {
+    if !matches!(compression, 1 | 5 | 8) {
         return Err(Error::Format(format!(
-            "compression {compression} not supported, only uncompressed (1) and deflate (8)"
+            "compression {compression} not supported, only uncompressed (1), lzw (5) and \
+             deflate (8)"
         )));
     }
     if samples == 0 {

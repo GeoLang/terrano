@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-26: `CogReader` reads LZW tiles (TIFF compression 5), the default of
+  `gdal_translate -of COG`, with and without predictor 2 or 3, through the
+  `weezl` crate.
 - 2026-11-05: `write_cog_tiles` writes a COG one tile at a time from a
   callback, coarsest level first, into a seekable writer, and produces the same
   bytes as `write_cog_bands` for the same tiles. `SampleFormat::encode` and
