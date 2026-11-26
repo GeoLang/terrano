@@ -13,6 +13,13 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-11-26: a `ContourLine` carries its `level_index` and its vertices as
+  `ContourVertex` values: the cell the crossing starts from (`row`, `col`) and
+  the fraction of the way to the next cell's center (`row_fraction` or
+  `col_fraction`). `ContourVertex::cell_position` gives the fractional column
+  and row, measured down from the first row, where vertices used to be x and y
+  in cell-size units up from the last row. `ContourSegment` is no longer
+  public.
 - 2026-11-26: `grib::scan_grib` returns a `GribField` per field instead of a
   `GribMessage` per message, so a message holding several fields lists each,
   numbered as ecCodes numbers them, and `decode_grib_message` is
@@ -32,6 +39,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-11-26: `contours` computes each level as `base + index * interval`
+  instead of adding the interval up from the window's lowest level, so two
+  windows of one raster get the same level, and a crossing on a cell edge two
+  windows share is the same fraction in both. A saddle square pairs its top
+  edge with its right and its bottom edge with its left whatever its corner
+  values, which is what gdal_contour draws, and keeps the higher ground on the
+  left of every segment like the other cases. It used to pick the pairing from
+  the mean of the corners, joining the two low corners when that mean was high.
 - 2026-11-26: the GRIB2 reader reads real files. The grid definition section
   was read three octets off and refused any 72-byte template 3.0 section, signed
   values (scales, first and last latitude and longitude, forecast time, level

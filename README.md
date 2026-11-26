@@ -10,7 +10,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 ## Features
 
 - **Terrain analysis**: hillshade (0 to 255), slope in degrees and aspect in degrees clockwise from north, all from Horn's 3x3 gradient
-- **Contours**: lines at a given interval and base, segments joined into connected lines
+- **Contours**: lines at a given interval and base, segments joined into connected lines. Each vertex is a cell plus the fraction of the way to its neighbour's center, so windows of one raster sharing an edge put a crossing on it at the same place
 - **Viewshed**: line-of-sight visibility from an observer cell, ray cast to every cell inside a radius
 - **Watershed delineation**: every cell of a D8 flow direction raster labelled by the pit, flat or edge cell it drains to. Pour points are found by tracing, not supplied
 - **Flow direction**: D8 flow direction from a DEM

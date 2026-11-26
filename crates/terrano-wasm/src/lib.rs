@@ -219,9 +219,10 @@ pub fn contours(
     for line in lines {
         flat.push(line.level);
         flat.push(line.vertices.len() as f64);
-        for (x, y) in line.vertices {
-            flat.push(x);
-            flat.push(y);
+        for vertex in line.vertices {
+            let (col, row) = vertex.cell_position();
+            flat.push(col * cell_size);
+            flat.push((height - 1) as f64 * cell_size - row * cell_size);
         }
     }
     Ok(flat)

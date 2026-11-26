@@ -1,19 +1,67 @@
 use crate::Raster;
 
-/// A contour line segment (two endpoints).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContourSegment {
-    pub x1: f64,
-    pub y1: f64,
-    pub x2: f64,
-    pub y2: f64,
-}
-
 /// A contour line (connected polyline at a single elevation).
 #[derive(Debug, Clone)]
 pub struct ContourLine {
     pub level: f64,
-    pub vertices: Vec<(f64, f64)>,
+    pub level_index: i64,
+    pub vertices: Vec<ContourVertex>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContourVertex {
+    pub row: usize,
+    pub col: usize,
+    pub row_fraction: f64,
+    pub col_fraction: f64,
+}
+
+impl ContourVertex {
+    pub fn cell_position(&self) -> (f64, f64) {
+        (
+            self.col as f64 + self.col_fraction,
+            self.row as f64 + self.row_fraction,
+        )
+    }
+
+    fn across(row: usize, col: usize, fraction: f64) -> ContourVertex {
+        if fraction == 1.0 {
+            return ContourVertex::at_center(row, col + 1);
+        }
+        ContourVertex {
+            row,
+            col,
+            row_fraction: 0.0,
+            col_fraction: fraction,
+        }
+    }
+
+    fn down(row: usize, col: usize, fraction: f64) -> ContourVertex {
+        if fraction == 1.0 {
+            return ContourVertex::at_center(row + 1, col);
+        }
+        ContourVertex {
+            row,
+            col,
+            row_fraction: fraction,
+            col_fraction: 0.0,
+        }
+    }
+
+    fn at_center(row: usize, col: usize) -> ContourVertex {
+        ContourVertex {
+            row,
+            col,
+            row_fraction: 0.0,
+            col_fraction: 0.0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ContourSegment {
+    start: ContourVertex,
+    end: ContourVertex,
 }
 
 /// Generate contour lines from a DEM raster using marching squares.
@@ -26,7 +74,7 @@ pub struct ContourLine {
 /// # Returns
 /// Vector of contour lines, each with a level and vertex list.
 pub fn contours(dem: &Raster, interval: f64, base: f64) -> Vec<ContourLine> {
-    if interval <= 0.0 || dem.width() < 2 || dem.height() < 2 {
+    if !interval.is_finite() || interval <= 0.0 || dem.width() < 2 || dem.height() < 2 {
         return Vec::new();
     }
 
@@ -47,21 +95,20 @@ pub fn contours(dem: &Raster, interval: f64, base: f64) -> Vec<ContourLine> {
         return Vec::new();
     }
 
-    // Generate contour levels
-    let first_level = ((min_z - base) / interval).ceil() * interval + base;
-    let mut levels = Vec::new();
-    let mut level = first_level;
-    while level <= max_z {
-        levels.push(level);
-        level += interval;
+    let first_index = ((min_z - base) / interval).ceil();
+    let last_index = ((max_z - base) / interval).floor();
+    // f64 holds every integer up to 2^53 exactly
+    let exact = |index: f64| index.is_finite() && index.abs() <= 2f64.powi(53);
+    if !exact(first_index) || !exact(last_index) {
+        return Vec::new();
     }
 
-    // Generate segments for each level using marching squares
     let mut result = Vec::new();
-    for &level in &levels {
+    for level_index in first_index as i64..=last_index as i64 {
+        // running sums round differently in windows with different minima
+        let level = base + level_index as f64 * interval;
         let segments = march_squares(dem, level);
-        let lines = connect_segments(segments, level);
-        result.extend(lines);
+        result.extend(connect_segments(segments, level, level_index));
     }
 
     result
@@ -70,7 +117,6 @@ pub fn contours(dem: &Raster, interval: f64, base: f64) -> Vec<ContourLine> {
 /// Marching squares: generate line segments for a single contour level.
 fn march_squares(dem: &Raster, level: f64) -> Vec<ContourSegment> {
     let mut segments = Vec::new();
-    let cs = dem.cell_size;
 
     for row in 0..dem.height() - 1 {
         for col in 0..dem.width() - 1 {
@@ -84,10 +130,6 @@ fn march_squares(dem: &Raster, level: f64) -> Vec<ContourSegment> {
                 continue;
             }
 
-            // Cell origin (top-left corner in coordinate space)
-            let x0 = col as f64 * cs;
-            let y0 = (dem.height() - 1 - row) as f64 * cs; // Y increases upward
-
             // Classify corners: 1 if above or at level, 0 if below
             let case = ((tl >= level) as u8)
                 | (((tr >= level) as u8) << 1)
@@ -98,53 +140,33 @@ fn march_squares(dem: &Raster, level: f64) -> Vec<ContourSegment> {
                 continue; // Fully above or below
             }
 
-            // Interpolation positions on edges
-            let top = lerp_edge(tl, tr, level) * cs + x0;
-            let right = y0 - lerp_edge(tr, br, level) * cs;
-            let bottom = lerp_edge(bl, br, level) * cs + x0;
-            let left = y0 - lerp_edge(tl, bl, level) * cs;
-
-            // Edge midpoints
-            let top_pt = (top, y0);
-            let right_pt = (x0 + cs, right);
-            let bottom_pt = (bottom, y0 - cs);
-            let left_pt = (x0, left);
+            let top = ContourVertex::across(row, col, lerp_edge(tl, tr, level));
+            let right = ContourVertex::down(row, col + 1, lerp_edge(tr, br, level));
+            let bottom = ContourVertex::across(row + 1, col, lerp_edge(bl, br, level));
+            let left = ContourVertex::down(row, col, lerp_edge(tl, bl, level));
 
             match case {
-                1 => segments.push(seg(left_pt, top_pt)),
-                2 => segments.push(seg(top_pt, right_pt)),
-                3 => segments.push(seg(left_pt, right_pt)),
-                4 => segments.push(seg(right_pt, bottom_pt)),
+                1 => segments.push(seg(left, top)),
+                2 => segments.push(seg(top, right)),
+                3 => segments.push(seg(left, right)),
+                4 => segments.push(seg(right, bottom)),
+                // gdal_contour pairs a saddle's top edge with its right, bottom with left
                 5 => {
-                    // Saddle: two segments
-                    let center = (tl + tr + br + bl) / 4.0;
-                    if center >= level {
-                        segments.push(seg(left_pt, top_pt));
-                        segments.push(seg(right_pt, bottom_pt));
-                    } else {
-                        segments.push(seg(left_pt, bottom_pt));
-                        segments.push(seg(top_pt, right_pt));
-                    }
+                    segments.push(seg(right, top));
+                    segments.push(seg(left, bottom));
                 }
-                6 => segments.push(seg(top_pt, bottom_pt)),
-                7 => segments.push(seg(left_pt, bottom_pt)),
-                8 => segments.push(seg(bottom_pt, left_pt)),
-                9 => segments.push(seg(bottom_pt, top_pt)),
+                6 => segments.push(seg(top, bottom)),
+                7 => segments.push(seg(left, bottom)),
+                8 => segments.push(seg(bottom, left)),
+                9 => segments.push(seg(bottom, top)),
                 10 => {
-                    // Saddle: two segments
-                    let center = (tl + tr + br + bl) / 4.0;
-                    if center >= level {
-                        segments.push(seg(top_pt, right_pt));
-                        segments.push(seg(bottom_pt, left_pt));
-                    } else {
-                        segments.push(seg(left_pt, top_pt));
-                        segments.push(seg(right_pt, bottom_pt));
-                    }
+                    segments.push(seg(top, right));
+                    segments.push(seg(bottom, left));
                 }
-                11 => segments.push(seg(bottom_pt, right_pt)),
-                12 => segments.push(seg(right_pt, left_pt)),
-                13 => segments.push(seg(right_pt, top_pt)),
-                14 => segments.push(seg(top_pt, left_pt)),
+                11 => segments.push(seg(bottom, right)),
+                12 => segments.push(seg(right, left)),
+                13 => segments.push(seg(right, top)),
+                14 => segments.push(seg(top, left)),
                 _ => {}
             }
         }
@@ -153,13 +175,8 @@ fn march_squares(dem: &Raster, level: f64) -> Vec<ContourSegment> {
     segments
 }
 
-fn seg(a: (f64, f64), b: (f64, f64)) -> ContourSegment {
-    ContourSegment {
-        x1: a.0,
-        y1: a.1,
-        x2: b.0,
-        y2: b.1,
-    }
+fn seg(start: ContourVertex, end: ContourVertex) -> ContourSegment {
+    ContourSegment { start, end }
 }
 
 /// Linear interpolation along an edge to find where the contour crosses.
@@ -172,12 +189,15 @@ fn lerp_edge(v1: f64, v2: f64, level: f64) -> f64 {
 }
 
 /// Connect individual segments into polylines.
-fn connect_segments(segments: Vec<ContourSegment>, level: f64) -> Vec<ContourLine> {
+fn connect_segments(
+    segments: Vec<ContourSegment>,
+    level: f64,
+    level_index: i64,
+) -> Vec<ContourLine> {
     if segments.is_empty() {
         return Vec::new();
     }
 
-    let eps = 1e-8;
     let mut used = vec![false; segments.len()];
     let mut lines = Vec::new();
 
@@ -187,10 +207,7 @@ fn connect_segments(segments: Vec<ContourSegment>, level: f64) -> Vec<ContourLin
         }
         used[start_idx] = true;
 
-        let mut vertices = vec![
-            (segments[start_idx].x1, segments[start_idx].y1),
-            (segments[start_idx].x2, segments[start_idx].y2),
-        ];
+        let mut vertices = vec![segments[start_idx].start, segments[start_idx].end];
 
         // Grow forward
         loop {
@@ -200,13 +217,13 @@ fn connect_segments(segments: Vec<ContourSegment>, level: f64) -> Vec<ContourLin
                 if used[i] {
                     continue;
                 }
-                if close(tail, (segments[i].x1, segments[i].y1), eps) {
-                    vertices.push((segments[i].x2, segments[i].y2));
+                if segments[i].start == tail {
+                    vertices.push(segments[i].end);
                     used[i] = true;
                     found = true;
                     break;
-                } else if close(tail, (segments[i].x2, segments[i].y2), eps) {
-                    vertices.push((segments[i].x1, segments[i].y1));
+                } else if segments[i].end == tail {
+                    vertices.push(segments[i].start);
                     used[i] = true;
                     found = true;
                     break;
@@ -225,13 +242,13 @@ fn connect_segments(segments: Vec<ContourSegment>, level: f64) -> Vec<ContourLin
                 if used[i] {
                     continue;
                 }
-                if close(head, (segments[i].x2, segments[i].y2), eps) {
-                    vertices.insert(0, (segments[i].x1, segments[i].y1));
+                if segments[i].end == head {
+                    vertices.insert(0, segments[i].start);
                     used[i] = true;
                     found = true;
                     break;
-                } else if close(head, (segments[i].x1, segments[i].y1), eps) {
-                    vertices.insert(0, (segments[i].x2, segments[i].y2));
+                } else if segments[i].start == head {
+                    vertices.insert(0, segments[i].end);
                     used[i] = true;
                     found = true;
                     break;
@@ -242,14 +259,14 @@ fn connect_segments(segments: Vec<ContourSegment>, level: f64) -> Vec<ContourLin
             }
         }
 
-        lines.push(ContourLine { level, vertices });
+        lines.push(ContourLine {
+            level,
+            level_index,
+            vertices,
+        });
     }
 
     lines
-}
-
-fn close(a: (f64, f64), b: (f64, f64), eps: f64) -> bool {
-    (a.0 - b.0).abs() < eps && (a.1 - b.1).abs() < eps
 }
 
 /// Fill sinks (depressions) in a DEM using a priority-flood algorithm.
@@ -361,6 +378,7 @@ pub fn fill_sinks(dem: &Raster) -> Raster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn test_contours_simple_slope() {
@@ -394,6 +412,153 @@ mod tests {
                 "contour at {} has {} vertices",
                 line.level,
                 line.vertices.len()
+            );
+        }
+    }
+
+    fn window(
+        value: impl Fn(usize, usize) -> f64,
+        first_row: usize,
+        first_col: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Raster {
+        let mut data = Vec::with_capacity(rows * cols);
+        for row in first_row..first_row + rows {
+            for col in first_col..first_col + cols {
+                data.push(value(row, col));
+            }
+        }
+        Raster::from_vec(cols, rows, data, 1.0, -9999.0).unwrap()
+    }
+
+    #[test]
+    fn a_level_is_the_same_in_windows_with_different_minima() {
+        let ramp = |row: usize, col: usize| 0.37 * col as f64 + 0.011 * row as f64;
+        let levels = |dem: &Raster| -> HashMap<i64, u64> {
+            contours(dem, 0.1, 0.05)
+                .iter()
+                .map(|line| (line.level_index, line.level.to_bits()))
+                .collect()
+        };
+        let low = levels(&window(ramp, 0, 0, 4, 20));
+        let high = levels(&window(ramp, 0, 9, 4, 11));
+        let shared: Vec<i64> = high
+            .keys()
+            .filter(|k| low.contains_key(k))
+            .copied()
+            .collect();
+        assert!(shared.len() >= 10, "only {} shared levels", shared.len());
+        for k in shared {
+            assert_eq!(low[&k], high[&k], "level index {k}");
+            assert_eq!(f64::from_bits(low[&k]), 0.05 + k as f64 * 0.1);
+        }
+    }
+
+    #[test]
+    fn a_base_far_outside_the_data_returns_instead_of_looping() {
+        let dem = Raster::from_vec(2, 2, vec![1.0, 2.0, 3.0, 4.0], 1.0, -9999.0).unwrap();
+        for base in [-1e19, 1e19, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert!(contours(&dem, 1.0, base).is_empty(), "base {base}");
+        }
+        assert_eq!(contours(&dem, 1.0, 0.5).len(), 3);
+    }
+
+    fn cone(row: usize, col: usize) -> f64 {
+        300.0 - 7.3 * (col as f64 - 9.4).hypot(row as f64 - 7.7)
+    }
+
+    type GlobalCrossing = (i64, usize, usize, u64, u64);
+
+    fn global_crossings(
+        dem: &Raster,
+        first_row: usize,
+        first_col: usize,
+        keep: impl Fn(&ContourVertex, usize, usize) -> bool,
+    ) -> Vec<GlobalCrossing> {
+        let mut crossings: Vec<GlobalCrossing> = contours(dem, 10.0, 0.0)
+            .iter()
+            .flat_map(|line| line.vertices.iter().map(move |v| (line.level_index, v)))
+            .filter(|(_, v)| keep(v, v.row + first_row, v.col + first_col))
+            .map(|(level_index, v)| {
+                (
+                    level_index,
+                    v.row + first_row,
+                    v.col + first_col,
+                    v.row_fraction.to_bits(),
+                    v.col_fraction.to_bits(),
+                )
+            })
+            .collect();
+        crossings.sort_unstable();
+        crossings.dedup();
+        crossings
+    }
+
+    #[test]
+    fn windows_sharing_a_column_pair_agree_on_its_crossings_bit_for_bit() {
+        // the squares between columns 9 and 10 lie in both windows
+        let in_shared_squares = |v: &ContourVertex, _: usize, col: usize| {
+            col == 9 || (col == 10 && v.col_fraction == 0.0)
+        };
+        let left = global_crossings(&window(cone, 0, 0, 16, 11), 0, 0, in_shared_squares);
+        let right = global_crossings(&window(cone, 0, 9, 16, 11), 0, 9, in_shared_squares);
+        assert!(left.len() >= 8, "only {} crossings", left.len());
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn windows_sharing_a_row_pair_agree_on_its_crossings_bit_for_bit() {
+        // the squares between rows 7 and 8 lie in both windows
+        let in_shared_squares = |v: &ContourVertex, row: usize, _: usize| {
+            row == 7 || (row == 8 && v.row_fraction == 0.0)
+        };
+        let upper = global_crossings(&window(cone, 0, 0, 9, 20), 0, 0, in_shared_squares);
+        let lower = global_crossings(&window(cone, 7, 0, 9, 20), 7, 0, in_shared_squares);
+        assert!(upper.len() >= 8, "only {} crossings", upper.len());
+        assert_eq!(upper, lower);
+    }
+
+    fn square_edge(v: &ContourVertex) -> &'static str {
+        match (v.row, v.col, v.row_fraction > 0.0, v.col_fraction > 0.0) {
+            (0, 0, false, true) => "top",
+            (0, 1, true, false) => "right",
+            (1, 0, false, true) => "bottom",
+            (0, 0, true, false) => "left",
+            other => panic!("{other:?} is not on an edge of the square"),
+        }
+    }
+
+    #[test]
+    fn a_saddle_pairs_its_top_edge_with_its_right_and_its_bottom_with_its_left() {
+        // gdal_contour 3.13 draws these same pairs for every square and level below
+        let saddles = [
+            ([10.0, 0.0, 2.0, 10.0], 5.0),
+            ([10.0, 0.0, 0.0, 8.0], 5.0),
+            ([10.0, 0.0, 0.0, 10.0], 2.0),
+            ([10.0, 0.0, 0.0, 10.0], 8.0),
+            ([0.0, 10.0, 10.0, 0.0], 2.0),
+            ([0.0, 10.0, 10.0, 0.0], 8.0),
+        ];
+        for (values, level) in saddles {
+            let dem = Raster::from_vec(2, 2, values.to_vec(), 1.0, -9999.0).unwrap();
+            let mut pairs: Vec<[&str; 2]> = contours(&dem, level, 0.0)
+                .iter()
+                .filter(|line| line.level == level)
+                .map(|line| {
+                    let mut ends = [
+                        square_edge(&line.vertices[0]),
+                        square_edge(&line.vertices[line.vertices.len() - 1]),
+                    ];
+                    ends.sort_unstable();
+                    ends
+                })
+                .collect();
+            pairs.sort_unstable();
+            assert_eq!(
+                pairs,
+                [["bottom", "left"], ["right", "top"]],
+                "{values:?} at level {level}"
             );
         }
     }
