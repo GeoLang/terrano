@@ -140,16 +140,13 @@ fn direction(a: Vertex, b: Vertex) -> (isize, isize) {
     (b.0 as isize - a.0 as isize, b.1 as isize - a.1 as isize)
 }
 
-/// At a pinch, where two diagonal cells of one region meet at a corner, a
-/// vertex carries two outgoing edges. Taking the sharpest right turn closes
-/// the nearer lobe first, so each lobe becomes its own ring instead of one
-/// self-crossing ring.
 fn pick_next(cur: Vertex, incoming: Option<(isize, isize)>, nexts: &[Vertex]) -> usize {
     if nexts.len() == 1 {
         return 0;
     }
     let Some((dx, dy)) = incoming else { return 0 };
-    for want in [(-dy, dx), (dx, dy), (dy, -dx), (-dx, -dy)] {
+    // diagonal cells of one region always connect elsewhere, and a turn toward them merges a hole's ring into the ring beside it
+    for want in [(dy, -dx), (dx, dy), (-dy, dx), (-dx, -dy)] {
         if let Some(i) = nexts.iter().position(|&n| direction(cur, n) == want) {
             return i;
         }
@@ -165,7 +162,8 @@ fn chain_rings(edges: Vec<(Vertex, Vertex)>) -> Vec<Vec<Vertex>> {
     }
 
     let mut rings = Vec::new();
-    let starts: Vec<Vertex> = outgoing.keys().copied().collect();
+    let mut starts: Vec<Vertex> = outgoing.keys().copied().collect();
+    starts.sort_unstable();
     for start in starts {
         while outgoing.get(&start).is_some_and(|v| !v.is_empty()) {
             let mut ring = vec![start];
@@ -368,6 +366,46 @@ mod tests {
 
         assert_eq!(polys.len(), 2);
         assert!(polys.iter().all(|p| p.value == 2.0));
+    }
+
+    fn visits_each_vertex_once(ring: &[(f64, f64)]) -> bool {
+        let open = &ring[..ring.len() - 1];
+        open.iter()
+            .enumerate()
+            .all(|(i, a)| open[i + 1..].iter().all(|b| a != b))
+    }
+
+    #[test]
+    fn holes_meeting_at_a_corner_are_separate_rings() {
+        let data = vec![
+            1.0, 1.0, 1.0, 1.0, //
+            1.0, 5.0, 1.0, 1.0, //
+            1.0, 1.0, 5.0, 1.0, //
+            1.0, 1.0, 1.0, 1.0,
+        ];
+        let polys = polygonize(&raster(4, 4, data));
+
+        let ones: Vec<_> = polys.iter().filter(|p| p.value == 1.0).collect();
+        assert_eq!(ones.len(), 1);
+        assert_eq!(ones[0].rings.len(), 3);
+        assert!(ones[0].rings.iter().all(|r| visits_each_vertex_once(r)));
+        assert_eq!(area(ones[0]), 14.0);
+    }
+
+    #[test]
+    fn a_hole_meeting_the_shell_at_a_corner_is_its_own_ring() {
+        let data = vec![
+            1.0, 1.0, 1.0, //
+            1.0, 5.0, 1.0, //
+            1.0, 1.0, 5.0,
+        ];
+        let polys = polygonize(&raster(3, 3, data));
+
+        let ones: Vec<_> = polys.iter().filter(|p| p.value == 1.0).collect();
+        assert_eq!(ones.len(), 1);
+        assert_eq!(ones[0].rings.len(), 2);
+        assert!(ones[0].rings.iter().all(|r| visits_each_vertex_once(r)));
+        assert_eq!(area(ones[0]), 7.0);
     }
 
     #[test]
