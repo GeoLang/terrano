@@ -1,9 +1,9 @@
 // Comprehensive integration tests for terrano-core.
 
 use terrano_core::{
-    BandedRaster, BinaryOp, CogReader, GeoTiffMetadata, Raster, SampleFormat, UnaryOp, aspect,
-    contours, fill_sinks, flow_accumulation, flow_direction, hillshade, read_geotiff_bands,
-    reclassify, slope, stream_order, write_geotiff, write_geotiff_bands,
+    BandedRaster, BinaryOp, CogParams, CogReader, GeoTiffMetadata, Raster, SampleFormat, UnaryOp,
+    aspect, contours, fill_sinks, flow_accumulation, flow_direction, hillshade, read_geotiff_bands,
+    reclassify, slope, stream_order, write_cog, write_geotiff, write_geotiff_bands,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -725,4 +725,45 @@ fn test_cog_reader_reads_gdal_lzw_float32_with_floating_point_predictor() {
             },
         ],
     );
+}
+
+#[test]
+fn test_cog_levels_report_the_sample_layout_gdal_wrote() {
+    for (cog, format, predictor) in [
+        (GDAL_LZW_INT16_PREDICTOR_2, SampleFormat::I16, 2),
+        (GDAL_LZW_FLOAT32_PREDICTOR_3, SampleFormat::F32, 3),
+        (GDAL_LZW_BYTE_MASKED, SampleFormat::U8, 1),
+    ] {
+        let reader = CogReader::open(cog).unwrap();
+        for level in reader.levels() {
+            assert_eq!(level.sample_format(), format);
+            // tiff compression 5 is lzw
+            assert_eq!(level.compression(), 5);
+            assert_eq!(level.predictor(), predictor);
+            assert_eq!(level.nodata(), None);
+        }
+    }
+}
+
+#[test]
+fn test_cog_levels_report_the_nodata_and_compression_terrano_wrote() {
+    let raster = Raster::from_vec(4, 4, (0..16).map(f64::from).collect(), 1.0, -9999.0).unwrap();
+    let params = CogParams {
+        tile_width: 16,
+        tile_height: 16,
+        overview_levels: 1,
+        deflate: true,
+        format: SampleFormat::U16,
+        nodata: Some(65535.0),
+        ..CogParams::default()
+    };
+    let mut bytes = Vec::new();
+    write_cog(&raster, &params, &mut bytes).unwrap();
+    let reader = CogReader::open(bytes.as_slice()).unwrap();
+    let base = &reader.levels()[0];
+    assert_eq!(base.sample_format(), SampleFormat::U16);
+    // tiff compression 8 is deflate, predictor 1 is none
+    assert_eq!(base.compression(), 8);
+    assert_eq!(base.predictor(), 1);
+    assert_eq!(base.nodata(), Some(65535.0));
 }

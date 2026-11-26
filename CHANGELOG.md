@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-26: `CogLevel::sample_format`, `compression`, `predictor` and
+  `nodata` return what a level's IFD declares, so a caller can print what
+  `gdalinfo` prints.
 - 2026-11-26: `CogReader` reads LZW tiles (TIFF compression 5), the default of
   `gdal_translate -of COG`, with and without predictor 2 or 3, through the
   `weezl` crate.

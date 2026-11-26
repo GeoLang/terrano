@@ -878,6 +878,23 @@ impl CogLevel {
     fn tiles_across(&self) -> usize {
         self.width.div_ceil(self.tile_width)
     }
+
+    pub fn sample_format(&self) -> SampleFormat {
+        SampleFormat::from_tiff(self.bits as u16, self.format as u16)
+            .expect("parse_ifd accepts only bit depth and format pairs SampleFormat names")
+    }
+
+    pub fn compression(&self) -> u16 {
+        self.compression
+    }
+
+    pub fn predictor(&self) -> u16 {
+        self.predictor
+    }
+
+    pub fn nodata(&self) -> Option<f64> {
+        self.nodata
+    }
 }
 
 #[derive(Debug, Clone)]
