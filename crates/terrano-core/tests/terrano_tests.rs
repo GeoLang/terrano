@@ -1,10 +1,10 @@
 // Comprehensive integration tests for terrano-core.
 
 use terrano_core::{
-    BandedRaster, BinaryOp, CogParams, CogReader, GeoTiffMetadata, Raster, SampleFormat, TypedBand,
-    UnaryOp, aspect, contours, fill_sinks, flow_accumulation, flow_direction, hillshade,
-    read_geotiff_bands, reclassify, slope, stream_order, write_cog, write_geotiff,
-    write_geotiff_bands,
+    BandedRaster, BinaryOp, CogParams, CogReader, GeoKey, GeoKeyDirectory, GeoKeyValue,
+    GeoTiffMetadata, Raster, SampleFormat, TypedBand, UnaryOp, aspect, contours, fill_sinks,
+    flow_accumulation, flow_direction, hillshade, read_geotiff_bands, reclassify, slope,
+    stream_order, write_cog, write_geotiff, write_geotiff_bands,
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -516,7 +516,7 @@ fn test_write_geotiff_single_band_bytes_unchanged() {
         origin_y: 4500000.0,
         pixel_width: 10.0,
         pixel_height: 10.0,
-        epsg: 32632,
+        geo_keys: GeoKeyDirectory::projected(32632),
     };
 
     let mut buf = Vec::new();
@@ -554,7 +554,7 @@ fn test_banded_rgb_geotiff_roundtrip() {
         origin_y: 37.8,
         pixel_width: 0.5,
         pixel_height: 0.5,
-        epsg: 4326,
+        geo_keys: GeoKeyDirectory::geographic(4326),
     };
 
     let mut buf = Vec::new();
@@ -564,7 +564,7 @@ fn test_banded_rgb_geotiff_roundtrip() {
     assert_eq!(read.band_count(), 3);
     assert_eq!((read.width(), read.height()), (5, 5));
     assert_eq!(read.cell_size(), 0.5);
-    assert_eq!(read_meta.epsg, 4326);
+    assert_eq!(read_meta.geo_keys.epsg(), Some(4326));
     assert_eq!(read_meta.origin_x, -122.5);
     for (b, values) in bands.iter().enumerate() {
         assert_eq!(read.band(b).unwrap().data(), values.as_slice());
@@ -743,6 +743,58 @@ fn test_cog_levels_report_the_sample_layout_gdal_wrote() {
             assert_eq!(level.predictor(), predictor);
             assert_eq!(level.nodata(), None);
         }
+    }
+}
+
+#[test]
+fn test_cog_reader_reads_every_geokey_gdal_wrote_and_a_copy_keeps_them() {
+    let short = |id, value| GeoKey {
+        id,
+        value: GeoKeyValue::Short(value),
+    };
+    let doubles = |id, value| GeoKey {
+        id,
+        value: GeoKeyValue::Doubles(vec![value]),
+    };
+    let gdal_wgs84 = GeoKeyDirectory {
+        keys: vec![
+            short(1024, 2),
+            // the int16 file says PixelIsPoint, read back as PixelIsArea since the origin moves to the corner
+            short(1025, 1),
+            short(2048, 4326),
+            GeoKey {
+                id: 2049,
+                value: GeoKeyValue::Ascii("WGS 84".into()),
+            },
+            short(2054, 9102),
+            doubles(2057, 6378137.0),
+            doubles(2059, 298.257223563),
+        ],
+    };
+    for cog in [GDAL_LZW_BYTE_MASKED, GDAL_LZW_INT16_PREDICTOR_2] {
+        let reader = CogReader::open(cog).unwrap();
+        let meta = reader.meta();
+        assert_eq!(meta.geo_keys, gdal_wgs84);
+        assert_eq!(meta.geo_keys.epsg(), Some(4326));
+
+        let window = reader.read_window(0, 0, 0, 48, 40).unwrap();
+        let params = CogParams {
+            tile_width: 16,
+            tile_height: 16,
+            overview_levels: 0,
+            geo_keys: meta.geo_keys.clone(),
+            origin_x: meta.origin_x,
+            origin_y: meta.origin_y,
+            pixel_width: meta.pixel_width,
+            pixel_height: meta.pixel_height,
+            ..CogParams::default()
+        };
+        let mut copy = Vec::new();
+        write_cog(&window, &params, &mut copy).unwrap();
+        let copied = CogReader::open(copy.as_slice()).unwrap();
+        assert_eq!(copied.meta().geo_keys, gdal_wgs84);
+        assert_eq!(copied.meta().origin_x, meta.origin_x);
+        assert_eq!(copied.meta().origin_y, meta.origin_y);
     }
 }
 

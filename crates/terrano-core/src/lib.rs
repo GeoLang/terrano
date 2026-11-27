@@ -32,8 +32,8 @@ pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
 pub use error::Error;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
 pub use geotiff::{
-    GeoTiffMetadata, SampleFormat, SampleGrid, TypedBand, read_geotiff, read_geotiff_bands,
-    write_geotiff, write_geotiff_bands,
+    GeoKey, GeoKeyDirectory, GeoKeyValue, GeoTiffMetadata, SampleFormat, SampleGrid, TypedBand,
+    read_geotiff, read_geotiff_bands, write_geotiff, write_geotiff_bands,
 };
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use polygonize::{RegionPolygon, polygonize};

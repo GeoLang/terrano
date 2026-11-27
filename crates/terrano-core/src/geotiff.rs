@@ -13,8 +13,295 @@ pub struct GeoTiffMetadata {
     pub pixel_width: f64,
     /// Pixel height in map units (positive value; image grows downward)
     pub pixel_height: f64,
-    /// EPSG code for the CRS (e.g., 4326 for WGS84, 32632 for UTM zone 32N)
-    pub epsg: u16,
+    pub geo_keys: GeoKeyDirectory,
+}
+
+const GT_MODEL_TYPE_KEY: u16 = 1024;
+const GT_RASTER_TYPE_KEY: u16 = 1025;
+const GEODETIC_CRS_KEY: u16 = 2048;
+const PROJECTED_CRS_KEY: u16 = 3072;
+const MODEL_TYPE_PROJECTED: u16 = 1;
+const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
+const RASTER_PIXEL_IS_AREA: u16 = 1;
+const RASTER_PIXEL_IS_POINT: u16 = 2;
+const KEY_VALUE_USER_DEFINED: u16 = 32767;
+const GEO_DOUBLE_PARAMS_TAG: u16 = 34736;
+const GEO_ASCII_PARAMS_TAG: u16 = 34737;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeoKeyValue {
+    Short(u16),
+    Doubles(Vec<f64>),
+    Ascii(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoKey {
+    pub id: u16,
+    pub value: GeoKeyValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GeoKeyDirectory {
+    pub keys: Vec<GeoKey>,
+}
+
+pub(crate) struct GeoKeyTags {
+    directory: Vec<u16>,
+    doubles: Vec<f64>,
+    // geotiff ends each value with a pipe, and tiff ends the whole tag with a nul
+    ascii: Vec<u8>,
+}
+
+impl GeoKeyDirectory {
+    pub fn geographic(code: u16) -> Self {
+        Self::model_and_crs(MODEL_TYPE_GEOGRAPHIC, GEODETIC_CRS_KEY, code)
+    }
+
+    pub fn projected(code: u16) -> Self {
+        Self::model_and_crs(MODEL_TYPE_PROJECTED, PROJECTED_CRS_KEY, code)
+    }
+
+    fn model_and_crs(model_type: u16, crs_key: u16, code: u16) -> Self {
+        let short = |id, value| GeoKey {
+            id,
+            value: GeoKeyValue::Short(value),
+        };
+        Self {
+            keys: vec![short(GT_MODEL_TYPE_KEY, model_type), short(crs_key, code)],
+        }
+    }
+
+    pub fn epsg(&self) -> Option<u16> {
+        let projected = self.short(GT_MODEL_TYPE_KEY) == Some(MODEL_TYPE_PROJECTED)
+            || self.short(PROJECTED_CRS_KEY).is_some();
+        let crs_key = if projected {
+            PROJECTED_CRS_KEY
+        } else {
+            GEODETIC_CRS_KEY
+        };
+        // geotiff 0 is undefined, 32767 user-defined and 32768 up private, none an epsg code
+        self.short(crs_key)
+            .filter(|&code| (1..KEY_VALUE_USER_DEFINED).contains(&code))
+    }
+
+    pub(crate) fn declaring_pixel_is_area(&self) -> Self {
+        let mut declared = self.clone();
+        if !self.keys.iter().any(|key| key.id == GT_RASTER_TYPE_KEY) {
+            declared.keys.push(GeoKey {
+                id: GT_RASTER_TYPE_KEY,
+                value: GeoKeyValue::Short(RASTER_PIXEL_IS_AREA),
+            });
+        }
+        declared
+    }
+
+    fn short(&self, id: u16) -> Option<u16> {
+        self.keys
+            .iter()
+            .find(|key| key.id == id)
+            .and_then(|key| match key.value {
+                GeoKeyValue::Short(value) => Some(value),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn read(directory: &[u8], doubles: &[u8], ascii: &[u8]) -> Result<Self, Error> {
+        if directory.is_empty() {
+            return Ok(Self::default());
+        }
+        let shorts: Vec<u16> = directory
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let key_count = *shorts.get(3).ok_or_else(|| {
+            Error::Format("GeoKeyDirectory is shorter than its four-short header".into())
+        })? as usize;
+        let entries = shorts.get(4..4 + key_count * 4).ok_or_else(|| {
+            Error::Format(format!(
+                "GeoKeyDirectory lists {key_count} keys in {} shorts",
+                shorts.len()
+            ))
+        })?;
+        let keys = entries
+            .chunks_exact(4)
+            .map(|entry| {
+                let (id, location, count, offset) = (entry[0], entry[1], entry[2], entry[3]);
+                let outside = |tag: &str| {
+                    Error::Format(format!(
+                        "geokey {id} points at {count} values from {offset} past the end of {tag}"
+                    ))
+                };
+                let value = match location {
+                    0 => GeoKeyValue::Short(offset),
+                    GEO_DOUBLE_PARAMS_TAG => {
+                        let start = usize::from(offset) * 8;
+                        let bytes = doubles
+                            .get(start..start + usize::from(count) * 8)
+                            .ok_or_else(|| outside("GeoDoubleParams"))?;
+                        GeoKeyValue::Doubles(
+                            bytes
+                                .chunks_exact(8)
+                                .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+                                .collect(),
+                        )
+                    }
+                    GEO_ASCII_PARAMS_TAG => {
+                        let start = usize::from(offset);
+                        let bytes = ascii
+                            .get(start..start + usize::from(count))
+                            .ok_or_else(|| outside("GeoAsciiParams"))?;
+                        // libgeotiff accepts a last value that ends at the tag's nul instead of a pipe
+                        let text = bytes
+                            .strip_suffix(b"|")
+                            .or_else(|| bytes.strip_suffix(b"\0"))
+                            .unwrap_or(bytes);
+                        GeoKeyValue::Ascii(text.iter().map(|&b| char::from(b)).collect())
+                    }
+                    other => {
+                        return Err(Error::Format(format!(
+                            "geokey {id} is stored in tiff tag {other}, and terrano reads geokeys \
+                             stored in the directory, GeoDoubleParams and GeoAsciiParams"
+                        )));
+                    }
+                };
+                Ok(GeoKey { id, value })
+            })
+            .collect::<Result<Vec<GeoKey>, Error>>()?;
+        Ok(Self { keys })
+    }
+
+    pub(crate) fn tags(&self) -> Result<GeoKeyTags, Error> {
+        let mut keys: Vec<&GeoKey> = self.keys.iter().collect();
+        // geotiff requires keys sorted by id
+        keys.sort_by_key(|key| key.id);
+        if let Some(pair) = keys.windows(2).find(|pair| pair[0].id == pair[1].id) {
+            return Err(Error::InvalidInput(format!(
+                "geokey {} appears twice",
+                pair[0].id
+            )));
+        }
+        let too_long = |id: u16| {
+            Error::InvalidInput(format!(
+                "geokey {id} does not fit the 16-bit counts and offsets of a GeoKeyDirectory"
+            ))
+        };
+        let key_count = u16::try_from(keys.len()).map_err(|_| {
+            Error::InvalidInput(format!(
+                "{} geokeys, and a GeoKeyDirectory counts them in 16 bits",
+                keys.len()
+            ))
+        })?;
+        let mut directory = vec![1, 1, 0, key_count];
+        let mut doubles: Vec<f64> = Vec::new();
+        let mut ascii: Vec<u8> = Vec::new();
+        for key in keys {
+            let (location, count, offset) = match &key.value {
+                GeoKeyValue::Short(value) => (0, 1, *value),
+                GeoKeyValue::Doubles(values) => {
+                    if values.is_empty() {
+                        return Err(Error::InvalidInput(format!(
+                            "geokey {} has an empty list of doubles",
+                            key.id
+                        )));
+                    }
+                    let offset = u16::try_from(doubles.len()).map_err(|_| too_long(key.id))?;
+                    let count = u16::try_from(values.len()).map_err(|_| too_long(key.id))?;
+                    doubles.extend_from_slice(values);
+                    (GEO_DOUBLE_PARAMS_TAG, count, offset)
+                }
+                GeoKeyValue::Ascii(text) => {
+                    let offset = u16::try_from(ascii.len()).map_err(|_| too_long(key.id))?;
+                    for c in text.chars() {
+                        // libgeotiff reads each ascii value by its count and keeps the pipes inside it
+                        let byte = u8::try_from(c).ok().filter(|&b| b != 0);
+                        let Some(byte) = byte else {
+                            return Err(Error::InvalidInput(format!(
+                                "geokey {} text {text:?} has {c:?}, and GeoAsciiParams holds \
+                                 single-byte characters other than nul",
+                                key.id
+                            )));
+                        };
+                        ascii.push(byte);
+                    }
+                    ascii.push(b'|');
+                    let count = u16::try_from(ascii.len() - usize::from(offset))
+                        .map_err(|_| too_long(key.id))?;
+                    (GEO_ASCII_PARAMS_TAG, count, offset)
+                }
+            };
+            directory.extend_from_slice(&[key.id, location, count, offset]);
+        }
+        if !ascii.is_empty() {
+            ascii.push(0);
+        }
+        Ok(GeoKeyTags {
+            directory,
+            doubles,
+            ascii,
+        })
+    }
+}
+
+impl GeoKeyTags {
+    pub(crate) fn param_tag_count(&self) -> u16 {
+        u16::from(!self.doubles.is_empty()) + u16::from(!self.ascii.is_empty())
+    }
+
+    fn ascii_block_bytes(&self) -> usize {
+        // tiff stores a value of four bytes or fewer in the entry itself
+        if self.ascii.len() <= 4 {
+            return 0;
+        }
+        // tiff starts every value on an even offset
+        self.ascii.len().next_multiple_of(2)
+    }
+
+    pub(crate) fn bytes(&self) -> u32 {
+        (self.directory.len() * 2 + self.doubles.len() * 8 + self.ascii_block_bytes()) as u32
+    }
+
+    pub(crate) fn push_ifd_entries(&self, buf: &mut Vec<u8>, block_offset: u32) {
+        let mut push_entry = |tag: u16, typ: u16, count: usize, value: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&(count as u32).to_le_bytes());
+            buf.extend_from_slice(&value.to_le_bytes());
+        };
+        push_entry(34735, 3, self.directory.len(), block_offset);
+        let doubles_offset = block_offset + self.directory.len() as u32 * 2;
+        if !self.doubles.is_empty() {
+            push_entry(
+                GEO_DOUBLE_PARAMS_TAG,
+                12,
+                self.doubles.len(),
+                doubles_offset,
+            );
+        }
+        if !self.ascii.is_empty() {
+            let value = if self.ascii_block_bytes() == 0 {
+                let mut inline = [0u8; 4];
+                inline[..self.ascii.len()].copy_from_slice(&self.ascii);
+                u32::from_le_bytes(inline)
+            } else {
+                doubles_offset + self.doubles.len() as u32 * 8
+            };
+            push_entry(GEO_ASCII_PARAMS_TAG, 2, self.ascii.len(), value);
+        }
+    }
+
+    pub(crate) fn push_blocks(&self, buf: &mut Vec<u8>) {
+        for value in &self.directory {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in &self.doubles {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        if self.ascii_block_bytes() > 0 {
+            buf.extend_from_slice(&self.ascii);
+            buf.resize(buf.len() + self.ascii_block_bytes() - self.ascii.len(), 0);
+        }
+    }
 }
 
 /// Sample layout used when writing raster values.
@@ -409,9 +696,9 @@ pub fn write_geotiff<W: Write>(
 
     let tiepoint: [f64; 6] = [0.0, 0.0, 0.0, meta.origin_x, meta.origin_y, 0.0];
     let pixel_scale: [f64; 3] = [meta.pixel_width, meta.pixel_height, 0.0];
-    let geo_keys = geo_keys_for(meta.epsg);
+    let geo_tags = meta.geo_keys.tags()?;
 
-    let num_tags: u16 = 13;
+    let num_tags: u16 = 13 + geo_tags.param_tag_count();
     let ifd_start: u32 = 8;
     let ifd_size: u32 = 2 + (num_tags as u32) * 12 + 4; // count + entries + next_ifd
 
@@ -419,7 +706,7 @@ pub fn write_geotiff<W: Write>(
     let tiepoint_offset = ifd_start + ifd_size;
     let pixel_scale_offset = tiepoint_offset + 48;
     let geo_keys_offset = pixel_scale_offset + 24;
-    let strip_offset = geo_keys_offset + geo_keys.len() as u32 * 2;
+    let strip_offset = geo_keys_offset + geo_tags.bytes();
 
     let mut buf: Vec<u8> = Vec::with_capacity((strip_offset + strip_byte_count) as usize);
 
@@ -444,8 +731,7 @@ pub fn write_geotiff<W: Write>(
     write_ifd_entry(&mut buf, 339, 3, 1, 3)?; // SampleFormat=Float
     write_ifd_entry(&mut buf, 33550, 12, 3, pixel_scale_offset)?; // ModelPixelScaleTag
     write_ifd_entry(&mut buf, 33922, 12, 6, tiepoint_offset)?; // ModelTiepointTag
-    write_ifd_entry(&mut buf, 34735, 3, geo_keys.len() as u32, geo_keys_offset)?;
-    // GeoKeyDirectoryTag
+    geo_tags.push_ifd_entries(&mut buf, geo_keys_offset);
 
     // Next IFD offset (0 = no more IFDs)
     write_u32(&mut buf, 0)?;
@@ -460,10 +746,7 @@ pub fn write_geotiff<W: Write>(
         write_f64(&mut buf, val)?;
     }
 
-    // geo keys
-    for &val in &geo_keys {
-        write_u16(&mut buf, val)?;
-    }
+    geo_tags.push_blocks(&mut buf);
 
     // Strip data (raster values as f64, row-major)
     for row in 0..raster.height() {
@@ -519,11 +802,11 @@ pub fn write_geotiff_bands<W: Write>(
 
     let bits_per_sample = vec![format.bits(); samples as usize];
     let sample_formats = vec![format.tag_value(); samples as usize];
-    let geo_keys = geo_keys_for(meta.epsg);
+    let geo_tags = meta.geo_keys.tags()?;
     let tiepoint: [f64; 6] = [0.0, 0.0, 0.0, meta.origin_x, meta.origin_y, 0.0];
     let pixel_scale: [f64; 3] = [meta.pixel_width, meta.pixel_height, 0.0];
 
-    let num_tags: u16 = if extra_samples.is_empty() { 14 } else { 15 };
+    let num_tags: u16 = 14 + u16::from(!extra_samples.is_empty()) + geo_tags.param_tag_count();
     let ifd_start: u32 = 8;
     let mut next = ifd_start + 2 + u32::from(num_tags) * 12 + 4;
 
@@ -536,7 +819,7 @@ pub fn write_geotiff_bands<W: Write>(
     let tiepoint_offset = next;
     next += 48;
     let geo_keys_offset = next;
-    next += geo_keys.len() as u32 * 2;
+    next += geo_tags.bytes();
     let strip_offset = next;
 
     let mut buf: Vec<u8> = Vec::with_capacity((strip_offset + strip_byte_count) as usize);
@@ -570,7 +853,7 @@ pub fn write_geotiff_bands<W: Write>(
     write_ifd_entry(&mut buf, 339, 3, samples, sample_format_value)?; // SampleFormat
     write_ifd_entry(&mut buf, 33550, 12, 3, pixel_scale_offset)?; // ModelPixelScaleTag
     write_ifd_entry(&mut buf, 33922, 12, 6, tiepoint_offset)?; // ModelTiepointTag
-    write_ifd_entry(&mut buf, 34735, 3, geo_keys.len() as u32, geo_keys_offset)?; // GeoKeyDirectoryTag
+    geo_tags.push_ifd_entries(&mut buf, geo_keys_offset);
     write_u32(&mut buf, 0)?; // no further IFDs
 
     write_shorts_block(&mut buf, &bits_per_sample)?;
@@ -582,9 +865,7 @@ pub fn write_geotiff_bands<W: Write>(
     for &val in &tiepoint {
         write_f64(&mut buf, val)?;
     }
-    for &val in &geo_keys {
-        write_u16(&mut buf, val)?;
-    }
+    geo_tags.push_blocks(&mut buf);
 
     // strip data, pixel-interleaved
     for row in 0..raster.height() {
@@ -626,6 +907,10 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<(BandedRaster, GeoTiffMetadata)
     let mut pixel_scale_offset = 0u32;
     let mut geo_keys_offset = 0u32;
     let mut geo_keys_count = 0u32;
+    let mut geo_doubles_offset = 0u32;
+    let mut geo_doubles_count = 0u32;
+    let mut geo_ascii_offset = 0u32;
+    let mut geo_ascii_count = 0u32;
 
     for i in 0..num_entries {
         let entry_off = ifd_offset + 2 + i * 12;
@@ -648,6 +933,19 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<(BandedRaster, GeoTiffMetadata)
             34735 => {
                 geo_keys_count = count;
                 geo_keys_offset = value;
+            }
+            GEO_DOUBLE_PARAMS_TAG => {
+                geo_doubles_count = count;
+                geo_doubles_offset = value;
+            }
+            GEO_ASCII_PARAMS_TAG => {
+                geo_ascii_count = count;
+                // tiff stores an ascii value of four bytes or fewer in the entry itself
+                geo_ascii_offset = if count <= 4 {
+                    (entry_off + 8) as u32
+                } else {
+                    value
+                };
             }
             _ => {}
         }
@@ -729,10 +1027,15 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<(BandedRaster, GeoTiffMetadata)
         data.get(offset as usize..offset as usize + len)
             .ok_or_else(|| Error::Format("georeferencing tag outside file".into()))
     };
+    let geo_keys = GeoKeyDirectory::read(
+        tag_bytes(geo_keys_offset, geo_keys_count as usize * 2)?,
+        tag_bytes(geo_doubles_offset, geo_doubles_count as usize * 8)?,
+        tag_bytes(geo_ascii_offset, geo_ascii_count as usize)?,
+    )?;
     let meta = geo_metadata(
         tag_bytes(pixel_scale_offset, 24)?,
         tag_bytes(tiepoint_offset, 48)?,
-        tag_bytes(geo_keys_offset, geo_keys_count as usize * 2)?,
+        geo_keys,
     );
 
     let nodata = -9999.0;
@@ -766,27 +1069,6 @@ pub fn read_geotiff(data: &[u8]) -> Result<(Raster, GeoTiffMetadata), Error> {
 
 // --- Helper functions ---
 
-/// GeoKeyDirectoryTag body: version, revision, minor, key count, then key entries.
-///
-/// Key 1024 = GTModelTypeGeoKey (1=Projected, 2=Geographic), 2048 =
-/// GeographicTypeGeoKey, 3072 = ProjectedCSTypeGeoKey.
-fn geo_keys_for(epsg: u16) -> Vec<u16> {
-    let model_type: u16 = if epsg < 5000 { 2 } else { 1 };
-    if model_type == 2 {
-        vec![
-            1, 1, 0, 2, // version 1.1.0, 2 keys
-            1024, 0, 1, model_type, // GTModelTypeGeoKey = Geographic
-            2048, 0, 1, epsg, // GeographicTypeGeoKey
-        ]
-    } else {
-        vec![
-            1, 1, 0, 2, // version 1.1.0, 2 keys
-            1024, 0, 1, model_type, // GTModelTypeGeoKey = Projected
-            3072, 0, 1, epsg, // ProjectedCSTypeGeoKey
-        ]
-    }
-}
-
 fn first_ifd_offset(data: &[u8]) -> Result<usize, Error> {
     if data.len() < 8 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file too small").into());
@@ -816,7 +1098,7 @@ fn first_ifd_offset(data: &[u8]) -> Result<usize, Error> {
 pub(crate) fn geo_metadata(
     pixel_scale: &[u8],
     tiepoint: &[u8],
-    geo_keys: &[u8],
+    mut geo_keys: GeoKeyDirectory,
 ) -> GeoTiffMetadata {
     let pixel_width = read_f64_at(pixel_scale, 0);
     let pixel_height = read_f64_at(pixel_scale, 8);
@@ -824,24 +1106,14 @@ pub(crate) fn geo_metadata(
     let mut origin_x = read_f64_at(tiepoint, 24) - read_f64_at(tiepoint, 0) * pixel_width;
     let mut origin_y = read_f64_at(tiepoint, 32) + read_f64_at(tiepoint, 8) * pixel_height;
 
-    let mut epsg = 0u16;
-    if geo_keys.len() >= 16 {
-        // skip the 4-short header, then read key entries
-        let num_keys = read_u16_at(geo_keys, 6) as usize;
-        for k in 0..num_keys {
-            let base = 8 + k * 8;
-            if base + 8 > geo_keys.len() {
-                break;
-            }
-            let key_id = read_u16_at(geo_keys, base);
-            let key_val = read_u16_at(geo_keys, base + 6);
-            if key_id == 2048 || key_id == 3072 {
-                epsg = key_val;
-            }
-            // geotiff RasterPixelIsPoint puts the tiepoint on the center of its pixel
-            if key_id == 1025 && key_val == 2 {
-                origin_x -= pixel_width / 2.0;
-                origin_y += pixel_height / 2.0;
+    if geo_keys.short(GT_RASTER_TYPE_KEY) == Some(RASTER_PIXEL_IS_POINT) {
+        // geotiff RasterPixelIsPoint puts the tiepoint on the center of its pixel
+        origin_x -= pixel_width / 2.0;
+        origin_y += pixel_height / 2.0;
+        // writers put the tiepoint on the pixel corner, so a kept PixelIsPoint shifts the copy half a pixel
+        for key in &mut geo_keys.keys {
+            if key.id == GT_RASTER_TYPE_KEY {
+                key.value = GeoKeyValue::Short(RASTER_PIXEL_IS_AREA);
             }
         }
     }
@@ -851,7 +1123,7 @@ pub(crate) fn geo_metadata(
         origin_y,
         pixel_width,
         pixel_height,
-        epsg,
+        geo_keys,
     }
 }
 
@@ -991,6 +1263,43 @@ fn read_f64_at(data: &[u8], offset: usize) -> f64 {
 }
 
 #[cfg(test)]
+pub(crate) fn user_defined_lcc_keys() -> GeoKeyDirectory {
+    // libgeotiff key ids for a two-parallel Lambert conformal conic on WGS 84 with no EPSG code
+    let short = |id, value| GeoKey {
+        id,
+        value: GeoKeyValue::Short(value),
+    };
+    let double = |id, value| GeoKey {
+        id,
+        value: GeoKeyValue::Doubles(vec![value]),
+    };
+    let ascii = |id, text: &str| GeoKey {
+        id,
+        value: GeoKeyValue::Ascii(text.into()),
+    };
+    GeoKeyDirectory {
+        keys: vec![
+            short(1024, 1),
+            short(1025, 1),
+            ascii(1026, "Daymet LCC"),
+            short(2048, 4326),
+            ascii(2049, "WGS 84"),
+            short(2054, 9102),
+            short(3072, 32767),
+            short(3074, 32767),
+            short(3075, 8),
+            short(3076, 9001),
+            double(3078, 25.0),
+            double(3079, 60.0),
+            double(3084, -100.0),
+            double(3085, 42.5),
+            double(3086, 0.0),
+            double(3087, 0.0),
+        ],
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1004,7 +1313,7 @@ mod tests {
             origin_y: 4500000.0,
             pixel_width: 10.0,
             pixel_height: 10.0,
-            epsg: 32632,
+            geo_keys: GeoKeyDirectory::projected(32632),
         };
 
         let mut buf = Vec::new();
@@ -1016,7 +1325,7 @@ mod tests {
         assert!((read_meta.origin_x - 500000.0).abs() < 1e-6);
         assert!((read_meta.origin_y - 4500000.0).abs() < 1e-6);
         assert!((read_meta.pixel_width - 10.0).abs() < 1e-6);
-        assert_eq!(read_meta.epsg, 32632);
+        assert_eq!(read_meta.geo_keys.epsg(), Some(32632));
 
         for row in 0..2 {
             for col in 0..3 {
@@ -1042,13 +1351,13 @@ mod tests {
             origin_y: 90.0,
             pixel_width: 1.0,
             pixel_height: 1.0,
-            epsg: 4326,
+            geo_keys: GeoKeyDirectory::geographic(4326),
         };
 
         let mut buf = Vec::new();
         write_geotiff(&raster, &meta, &mut buf).unwrap();
         let (_, read_meta) = read_geotiff(&buf).unwrap();
-        assert_eq!(read_meta.epsg, 4326);
+        assert_eq!(read_meta.geo_keys.epsg(), Some(4326));
     }
 
     fn utm_meta() -> GeoTiffMetadata {
@@ -1057,7 +1366,7 @@ mod tests {
             origin_y: 4500000.0,
             pixel_width: 10.0,
             pixel_height: 10.0,
-            epsg: 32632,
+            geo_keys: GeoKeyDirectory::projected(32632),
         }
     }
 
@@ -1122,7 +1431,7 @@ mod tests {
         assert_eq!(meta.origin_y, 4500000.0);
         assert_eq!(meta.pixel_width, 10.0);
         assert_eq!(meta.pixel_height, 10.0);
-        assert_eq!(meta.epsg, 32632);
+        assert_eq!(meta.geo_keys.epsg(), Some(32632));
         // names live in memory only
         assert_eq!(read.band_name(0), None);
     }
@@ -1147,7 +1456,7 @@ mod tests {
 
         let (read, meta) = read_geotiff_bands(&buf).unwrap();
         assert_bands_eq(&bands, &read);
-        assert_eq!(meta.epsg, 32632);
+        assert_eq!(meta.geo_keys.epsg(), Some(32632));
     }
 
     #[test]
@@ -1196,7 +1505,7 @@ mod tests {
 
         let (read, meta) = read_geotiff_bands(&buf).unwrap();
         assert_bands_eq(&[values], &read);
-        assert_eq!(meta.epsg, 32632);
+        assert_eq!(meta.geo_keys.epsg(), Some(32632));
     }
 
     #[test]
@@ -1268,7 +1577,7 @@ mod tests {
         let (read, meta) = read_geotiff(&buf).unwrap();
         assert_eq!(read.width(), 3);
         assert_eq!(read.height(), 2);
-        assert_eq!(meta.epsg, 32632);
+        assert_eq!(meta.geo_keys.epsg(), Some(32632));
         for row in 0..2 {
             for col in 0..3 {
                 assert_eq!(
@@ -1302,36 +1611,199 @@ mod tests {
     #[test]
     fn pixel_is_point_moves_the_origin_from_the_pixel_center_to_its_corner() {
         let mut buf = Vec::new();
-        write_geotiff(&band_of(vec![1.0; 6]), &utm_meta(), &mut buf).unwrap();
-        let keys_at = ifd_tag(&buf, 34735).unwrap().1 as usize;
-        buf[keys_at + 8..keys_at + 10].copy_from_slice(&1025u16.to_le_bytes());
-        buf[keys_at + 14..keys_at + 16].copy_from_slice(&2u16.to_le_bytes());
+        write_geotiff(&band_of(vec![1.0; 6]), &pixel_is_point_meta(), &mut buf).unwrap();
 
         let (_, meta) = read_geotiff(&buf).unwrap();
         assert_eq!(meta.origin_x, 499995.0);
         assert_eq!(meta.origin_y, 4500005.0);
         assert_eq!(meta.pixel_width, 10.0);
-        assert_eq!(meta.epsg, 32632);
+        assert_eq!(meta.geo_keys.epsg(), Some(32632));
+        assert_eq!(
+            meta.geo_keys.short(GT_RASTER_TYPE_KEY),
+            Some(RASTER_PIXEL_IS_AREA),
+            "the origin is the pixel corner now, so a copy must say PixelIsArea"
+        );
+
+        let mut copy = Vec::new();
+        write_geotiff(&band_of(vec![1.0; 6]), &meta, &mut copy).unwrap();
+        let (_, copied) = read_geotiff(&copy).unwrap();
+        assert_eq!(copied.origin_x, 499995.0);
+        assert_eq!(copied.origin_y, 4500005.0);
+    }
+
+    fn pixel_is_point_meta() -> GeoTiffMetadata {
+        let short = |id, value| GeoKey {
+            id,
+            value: GeoKeyValue::Short(value),
+        };
+        GeoTiffMetadata {
+            geo_keys: GeoKeyDirectory {
+                keys: vec![
+                    short(GT_MODEL_TYPE_KEY, MODEL_TYPE_PROJECTED),
+                    short(GT_RASTER_TYPE_KEY, RASTER_PIXEL_IS_POINT),
+                    short(PROJECTED_CRS_KEY, 32632),
+                ],
+            },
+            ..utm_meta()
+        }
     }
 
     #[test]
     fn tiepoint_raster_position_moves_the_origin_to_the_first_pixel() {
-        let mut buf = Vec::new();
-        write_geotiff(&band_of(vec![1.0; 6]), &utm_meta(), &mut buf).unwrap();
-        let tiepoint_at = ifd_tag(&buf, 33922).unwrap().1 as usize;
-        buf[tiepoint_at..tiepoint_at + 8].copy_from_slice(&3.0f64.to_le_bytes());
-        buf[tiepoint_at + 8..tiepoint_at + 16].copy_from_slice(&2.0f64.to_le_bytes());
+        let tiepoint_at_raster_3_2 = |meta: &GeoTiffMetadata| {
+            let mut buf = Vec::new();
+            write_geotiff(&band_of(vec![1.0; 6]), meta, &mut buf).unwrap();
+            let tiepoint_at = ifd_tag(&buf, 33922).unwrap().1 as usize;
+            buf[tiepoint_at..tiepoint_at + 8].copy_from_slice(&3.0f64.to_le_bytes());
+            buf[tiepoint_at + 8..tiepoint_at + 16].copy_from_slice(&2.0f64.to_le_bytes());
+            buf
+        };
 
-        let (_, meta) = read_geotiff(&buf).unwrap();
+        let (_, meta) = read_geotiff(&tiepoint_at_raster_3_2(&utm_meta())).unwrap();
         assert_eq!(meta.origin_x, 499970.0);
         assert_eq!(meta.origin_y, 4500020.0);
 
-        let keys_at = ifd_tag(&buf, 34735).unwrap().1 as usize;
-        buf[keys_at + 8..keys_at + 10].copy_from_slice(&1025u16.to_le_bytes());
-        buf[keys_at + 14..keys_at + 16].copy_from_slice(&2u16.to_le_bytes());
-        let (_, meta) = read_geotiff(&buf).unwrap();
+        let (_, meta) = read_geotiff(&tiepoint_at_raster_3_2(&pixel_is_point_meta())).unwrap();
         assert_eq!(meta.origin_x, 499965.0);
         assert_eq!(meta.origin_y, 4500025.0);
+    }
+
+    #[test]
+    fn user_defined_keys_are_written_as_the_standard_lays_them_out_and_read_back() {
+        let meta = GeoTiffMetadata {
+            geo_keys: user_defined_lcc_keys(),
+            ..utm_meta()
+        };
+        let mut buf = Vec::new();
+        write_geotiff(&band_of(vec![1.0; 6]), &meta, &mut buf).unwrap();
+
+        let keys_at = ifd_tag(&buf, 34735).unwrap().1 as usize;
+        let key = |index: usize| -> [u16; 4] {
+            let at = keys_at + 8 + index * 8;
+            [0, 2, 4, 6].map(|step| read_u16_at(&buf, at + step))
+        };
+        assert_eq!(
+            [0, 2, 4, 6].map(|step| read_u16_at(&buf, keys_at + step)),
+            [1, 1, 0, 16]
+        );
+        assert_eq!(key(2), [1026, 34737, 11, 0], "text plus its pipe");
+        assert_eq!(key(4), [2049, 34737, 7, 11]);
+        assert_eq!(key(6), [3072, 0, 1, 32767]);
+        assert_eq!(key(10), [3078, 34736, 1, 0]);
+        assert_eq!(key(15), [3087, 34736, 1, 5]);
+        let (doubles_count, doubles_at) = ifd_tag(&buf, 34736).unwrap();
+        assert_eq!(doubles_count, 6);
+        assert_eq!(read_f64_at(&buf, doubles_at as usize + 3 * 8), 42.5);
+        let (ascii_count, ascii_at) = ifd_tag(&buf, 34737).unwrap();
+        let ascii = &buf[ascii_at as usize..(ascii_at + ascii_count) as usize];
+        assert_eq!(ascii, b"Daymet LCC|WGS 84|\0");
+
+        let (_, read) = read_geotiff(&buf).unwrap();
+        assert_eq!(read.geo_keys, user_defined_lcc_keys());
+        assert_eq!(read.geo_keys.epsg(), None);
+
+        let mut copy = Vec::new();
+        write_geotiff(&band_of(vec![1.0; 6]), &read, &mut copy).unwrap();
+        assert_eq!(
+            copy, buf,
+            "a copy written from read metadata carries the same keys"
+        );
+    }
+
+    #[test]
+    fn user_defined_keys_survive_the_multi_band_writer_and_short_text_sits_in_the_entry() {
+        let mut geo_keys = user_defined_lcc_keys();
+        geo_keys.keys[2].value = GeoKeyValue::Ascii("A".into());
+        geo_keys.keys.retain(|key| key.id != 2049);
+        let meta = GeoTiffMetadata {
+            geo_keys,
+            ..utm_meta()
+        };
+        let raster = BandedRaster::new(vec![band_of(vec![1.0; 6]); 3]).unwrap();
+        let mut buf = Vec::new();
+        write_geotiff_bands(&raster, &meta, SampleFormat::U8, &mut buf).unwrap();
+
+        // "A|" and the closing nul fit the four bytes of the entry
+        assert_eq!(
+            ifd_tag(&buf, 34737).unwrap(),
+            (3, u32::from_le_bytes(*b"A|\0\0"))
+        );
+        let (_, read) = read_geotiff_bands(&buf).unwrap();
+        assert_eq!(read.geo_keys, meta.geo_keys);
+        assert_eq!(read.geo_keys.epsg(), None);
+    }
+
+    #[test]
+    fn epsg_is_the_projected_code_and_only_then_the_geodetic_one() {
+        let short = |id, value| GeoKey {
+            id,
+            value: GeoKeyValue::Short(value),
+        };
+        let epsg = |keys: Vec<GeoKey>| GeoKeyDirectory { keys }.epsg();
+        assert_eq!(epsg(vec![short(1024, 1), short(3072, 32632)]), Some(32632));
+        assert_eq!(epsg(vec![short(1024, 2), short(2048, 4326)]), Some(4326));
+        assert_eq!(epsg(vec![short(1024, 3), short(2048, 4978)]), Some(4978));
+        assert_eq!(epsg(vec![short(1024, 1), short(2048, 4326)]), None);
+        assert_eq!(epsg(vec![short(2048, 4326), short(3072, 32767)]), None);
+        assert_eq!(epsg(vec![short(1024, 2), short(2048, 32767)]), None);
+        assert_eq!(epsg(vec![short(1024, 2), short(2048, 0)]), None);
+        assert_eq!(epsg(vec![short(1024, 2), short(2048, 40000)]), None);
+        assert_eq!(epsg(Vec::new()), None);
+        assert_eq!(GeoKeyDirectory::projected(3857).epsg(), Some(3857));
+        assert_eq!(GeoKeyDirectory::geographic(4258).epsg(), Some(4258));
+    }
+
+    #[test]
+    fn the_caller_states_the_kind_whatever_range_the_code_is_in() {
+        let short = |id, value| GeoKey {
+            id,
+            value: GeoKeyValue::Short(value),
+        };
+        // epsg 7844 is GDA2020 geographic, 4087 is WGS 84 / World Equidistant Cylindrical
+        assert_eq!(
+            GeoKeyDirectory::geographic(7844).keys,
+            vec![short(1024, 2), short(2048, 7844)]
+        );
+        assert_eq!(
+            GeoKeyDirectory::projected(4087).keys,
+            vec![short(1024, 1), short(3072, 4087)]
+        );
+    }
+
+    #[test]
+    fn writing_refuses_keys_the_directory_cannot_hold() {
+        let refused = |geo_keys: GeoKeyDirectory| {
+            let meta = GeoTiffMetadata {
+                geo_keys,
+                ..utm_meta()
+            };
+            write_geotiff(&band_of(vec![1.0; 6]), &meta, &mut Vec::new()).unwrap_err()
+        };
+        let mut twice = user_defined_lcc_keys();
+        twice.keys.push(twice.keys[0].clone());
+        assert!(
+            refused(twice)
+                .to_string()
+                .contains("geokey 1024 appears twice")
+        );
+
+        let mut nul = user_defined_lcc_keys();
+        nul.keys[2].value = GeoKeyValue::Ascii("a\0b".into());
+        assert!(refused(nul).to_string().contains("geokey 1026"));
+    }
+
+    #[test]
+    fn a_pipe_inside_a_citation_round_trips() {
+        let mut geo_keys = user_defined_lcc_keys();
+        geo_keys.keys[2].value = GeoKeyValue::Ascii("GCS Name = unknown|Primem = Greenwich".into());
+        let meta = GeoTiffMetadata {
+            geo_keys: geo_keys.clone(),
+            ..utm_meta()
+        };
+        let mut buf = Vec::new();
+        write_geotiff(&band_of(vec![1.0; 6]), &meta, &mut buf).unwrap();
+        let (_, read) = read_geotiff(&buf).unwrap();
+        assert_eq!(read.geo_keys, geo_keys);
     }
 
     #[test]

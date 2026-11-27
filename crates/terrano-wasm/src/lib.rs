@@ -9,8 +9,8 @@
 //! ...) per ring], exterior ring first.
 
 use terrano_core::{
-    BandedRaster, BinaryOp, CogParams, FocalStat, Neighborhood, Raster, RegionPolygon,
-    SampleFormat, UnaryOp,
+    BandedRaster, BinaryOp, CogParams, FocalStat, GeoKeyDirectory, Neighborhood, Raster,
+    RegionPolygon, SampleFormat, UnaryOp,
 };
 use wasm_bindgen::prelude::*;
 
@@ -382,6 +382,16 @@ pub fn write_cog(
     )
 }
 
+fn epsg_geo_keys(epsg: u16) -> GeoKeyDirectory {
+    // TODO: the JS API should state whether the CRS is geographic or projected
+    // epsg numbers most geographic 2D CRSs from 4000 to 4999, with exceptions both ways
+    if (4000..=4999).contains(&epsg) {
+        GeoKeyDirectory::geographic(epsg)
+    } else {
+        GeoKeyDirectory::projected(epsg)
+    }
+}
+
 /// Encode a multi-band raster as a pixel-interleaved COG, returning the file
 /// bytes.
 ///
@@ -431,7 +441,7 @@ pub fn write_cog_bands(
         tile_width: tile_size,
         tile_height: tile_size,
         overview_levels,
-        epsg,
+        geo_keys: epsg_geo_keys(epsg),
         origin_x,
         origin_y,
         pixel_width,
@@ -621,7 +631,7 @@ mod tests {
             3,
             "full resolution plus two overviews"
         );
-        assert_eq!(reader.meta().epsg, 4326);
+        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
         assert_eq!(reader.meta().origin_x, 10.0);
 
         let window = reader.read_window(0, 0, 0, width, height).unwrap();

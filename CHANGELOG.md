@@ -60,6 +60,24 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-11-27: `GeoTiffMetadata::epsg` and `CogParams::epsg` are replaced by
+  `geo_keys: GeoKeyDirectory`, every key of the GeoKeyDirectory with its
+  GeoDoubleParams and GeoAsciiParams values as `GeoKey { id, value }`, where
+  `GeoKeyValue` is a `Short`, `Doubles` or `Ascii`. The readers keep every key
+  and the writers write them back, so a CRS with no EPSG code survives a copy.
+  `GeoKeyDirectory::epsg()` returns the ProjectedCSTypeGeoKey code, or the
+  GeographicTypeGeoKey code when the model is not projected, and `None` for 0,
+  32767 (user-defined), the private range or no key.
+  `GeoKeyDirectory::geographic(code)` and `GeoKeyDirectory::projected(code)`
+  build the keys for a code, the caller stating the kind. terrano used to guess
+  it from the code, geographic from 4000 to 4999 in `write_cog` and below 5000
+  in `write_geotiff`, which is wrong both ways in EPSG (7844 is geographic, 4087
+  projected). A PixelIsPoint file reads back with GTRasterTypeGeoKey
+  PixelIsArea, since the origin moves to the pixel corner. `write_cog` adds
+  GTRasterTypeGeoKey PixelIsArea when the keys have none, so its output is
+  unchanged for a code given the kind the old range gave it, and so is
+  `write_geotiff` output. terrano-wasm's `writeCog` and `writeCogBands` still
+  take an EPSG number and keep the 4000 to 4999 rule.
 - 2026-11-26: `CogParams` has a `palette` field, so a struct literal without
   `..CogParams::default()` has to set it.
 - 2026-11-26: a `ContourLine` carries its `level_index` and its vertices as

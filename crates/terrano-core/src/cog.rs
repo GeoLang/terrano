@@ -23,7 +23,10 @@
 
 use crate::Error;
 use crate::banded::BandedRaster;
-use crate::geotiff::{GeoTiffMetadata, Sample, SampleFormat, SampleGrid, TypedBand, geo_metadata};
+use crate::geotiff::{
+    GeoKeyDirectory, GeoKeyTags, GeoTiffMetadata, Sample, SampleFormat, SampleGrid, TypedBand,
+    geo_metadata,
+};
 use crate::raster::Raster;
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -35,8 +38,8 @@ pub struct CogParams {
     pub tile_height: u32,
     /// Number of overview levels to generate (0 = none).
     pub overview_levels: u32,
-    /// EPSG code for CRS.
-    pub epsg: u16,
+    // write_cog adds GTRasterTypeGeoKey as PixelIsArea when these keys have none
+    pub geo_keys: GeoKeyDirectory,
     /// X coordinate of the top-left corner.
     pub origin_x: f64,
     /// Y coordinate of the top-left corner.
@@ -75,7 +78,7 @@ impl Default for CogParams {
             tile_width: 256,
             tile_height: 256,
             overview_levels: 4,
-            epsg: 4326,
+            geo_keys: GeoKeyDirectory::geographic(4326),
             origin_x: 0.0,
             origin_y: 0.0,
             pixel_width: 1.0,
@@ -214,6 +217,7 @@ fn write_bands<W: Write>(
 
     check_nodata(params.format, params.nodata)?;
     check_palette(params, samples)?;
+    let geo_tags = params.geo_keys.declaring_pixel_is_area().tags()?;
     let sizes: Vec<(usize, usize)> = std::iter::once((width, height))
         .chain(overviews.iter().map(|ov| (ov.width, ov.height)))
         .collect();
@@ -252,7 +256,13 @@ fn write_bands<W: Write>(
         .iter()
         .map(|tiles| tiles.iter().map(|tile| tile.len() as u32).collect())
         .collect();
-    writer.write_all(&cog_header(&sizes, samples, params, &tile_byte_counts)?)?;
+    writer.write_all(&cog_header(
+        &sizes,
+        samples,
+        params,
+        &geo_tags,
+        &tile_byte_counts,
+    )?)?;
     for tiles in all_tile_data.iter().rev() {
         for tile in tiles {
             writer.write_all(tile)?;
@@ -277,12 +287,13 @@ pub fn write_cog_tiles<W: Write + Seek>(
     }
     check_nodata(params.format, params.nodata)?;
     check_palette(params, samples)?;
+    let geo_tags = params.geo_keys.declaring_pixel_is_area().tags()?;
     let sizes: Vec<(usize, usize)> = (0..=params.overview_levels)
         .map(|level| (width.div_ceil(1 << level), height.div_ceil(1 << level)))
         .collect();
     let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
     let tile_bytes = tile_width * tile_height * samples * params.format.bytes() as usize;
-    let header_bytes = 8 + ifd_layouts(&sizes, samples, params)
+    let header_bytes = 8 + ifd_layouts(&sizes, samples, params, &geo_tags)
         .iter()
         .map(IfdLayout::total)
         .sum::<usize>();
@@ -305,7 +316,13 @@ pub fn write_cog_tiles<W: Write + Seek>(
         }
     }
     writer.seek(SeekFrom::Start(0))?;
-    writer.write_all(&cog_header(&sizes, samples, params, &tile_byte_counts)?)?;
+    writer.write_all(&cog_header(
+        &sizes,
+        samples,
+        params,
+        &geo_tags,
+        &tile_byte_counts,
+    )?)?;
     Ok(())
 }
 
@@ -315,7 +332,12 @@ fn deflated(tile: &[u8]) -> Result<Vec<u8>, io::Error> {
     encoder.finish()
 }
 
-fn ifd_layouts(sizes: &[(usize, usize)], samples: usize, params: &CogParams) -> Vec<IfdLayout> {
+fn ifd_layouts(
+    sizes: &[(usize, usize)],
+    samples: usize,
+    params: &CogParams,
+    geo_tags: &GeoKeyTags,
+) -> Vec<IfdLayout> {
     let nodata = params.nodata.map(nodata_text);
     sizes
         .iter()
@@ -325,6 +347,8 @@ fn ifd_layouts(sizes: &[(usize, usize)], samples: usize, params: &CogParams) -> 
             n_tiles: width.div_ceil(params.tile_width as usize)
                 * height.div_ceil(params.tile_height as usize),
             overview: level > 0,
+            geo_param_tags: usize::from(geo_tags.param_tag_count()),
+            geo_tag_bytes: geo_tags.bytes() as usize,
             nodata: nodata.clone(),
             color_map_shorts: params
                 .palette
@@ -338,10 +362,11 @@ fn cog_header(
     sizes: &[(usize, usize)],
     samples: usize,
     params: &CogParams,
+    geo_tags: &GeoKeyTags,
     tile_byte_counts: &[Vec<u32>],
 ) -> Result<Vec<u8>, Error> {
     // per-ifd byte footprint decides every offset up front
-    let layouts = ifd_layouts(sizes, samples, params);
+    let layouts = ifd_layouts(sizes, samples, params, geo_tags);
     let mut ifd_starts = Vec::with_capacity(layouts.len());
     let mut at = 8usize;
     for layout in &layouts {
@@ -378,6 +403,7 @@ fn cog_header(
             pixel_width: params.pixel_width * factor,
             pixel_height: params.pixel_height * factor,
             params,
+            geo_tags,
             tile_offsets: &tile_offsets[level],
             tile_byte_counts: &tile_byte_counts[level],
             next_ifd_offset: ifd_starts.get(level + 1).map_or(0, |&start| start as u32),
@@ -611,10 +637,8 @@ fn bands_to_tiles(
 /// entries every level carries: 256, 257, 258, 259, 262, 277, 322, 323,
 /// 324, 325, 339, 33550, 33922, 34735
 const BASE_IFD_ENTRIES: usize = 14;
-/// 4-short header plus GTModelType, GTRasterType and the crs key
-const GEO_KEY_SHORTS: usize = 4 + 3 * 4;
-// pixel scale (24) + tiepoint (48) + geokey directory
-const GEO_BYTES: usize = 24 + 48 + GEO_KEY_SHORTS * 2;
+// pixel scale (24) + tiepoint (48)
+const GEO_ARRAY_BYTES: usize = 24 + 48;
 /// an ascii value of four bytes or fewer sits in the entry value field
 const INLINE_BYTES: usize = 4;
 
@@ -643,6 +667,8 @@ struct IfdLayout {
     samples: usize,
     n_tiles: usize,
     overview: bool,
+    geo_param_tags: usize,
+    geo_tag_bytes: usize,
     nodata: Option<String>,
     color_map_shorts: usize,
 }
@@ -666,6 +692,7 @@ impl IfdLayout {
     fn entries(&self) -> usize {
         BASE_IFD_ENTRIES
             + usize::from(self.overview)
+            + self.geo_param_tags
             + 2 * usize::from(self.samples > 1)
             + usize::from(self.nodata.is_some())
             + usize::from(self.color_map_shorts > 0)
@@ -683,6 +710,10 @@ impl IfdLayout {
         }
     }
 
+    fn geo_bytes(&self) -> usize {
+        GEO_ARRAY_BYTES + self.geo_tag_bytes
+    }
+
     fn tile_array_bytes(&self) -> usize {
         if self.n_tiles > 1 {
             self.n_tiles * 8
@@ -693,7 +724,7 @@ impl IfdLayout {
 
     fn total(&self) -> usize {
         self.directory_bytes()
-            + GEO_BYTES
+            + self.geo_bytes()
             + sample_array_bytes(self.samples)
             + self.extra_sample_bytes()
             + self.nodata_bytes()
@@ -710,6 +741,7 @@ struct IfdArgs<'a> {
     pixel_width: f64,
     pixel_height: f64,
     params: &'a CogParams,
+    geo_tags: &'a GeoKeyTags,
     tile_offsets: &'a [u32],
     tile_byte_counts: &'a [u32],
     next_ifd_offset: u32,
@@ -723,9 +755,9 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
     let scale_off = aux;
     let tiepoint_off = aux + 24;
     let geokeys_off = aux + 72;
-    let bits_off = aux + GEO_BYTES as u32;
+    let bits_off = aux + layout.geo_bytes() as u32;
     let formats_off = bits_off + if samples > 2 { samples as u32 * 2 } else { 0 };
-    let extra_off = aux + GEO_BYTES as u32 + sample_array_bytes(samples) as u32;
+    let extra_off = bits_off + sample_array_bytes(samples) as u32;
     let nodata_off = extra_off + layout.extra_sample_bytes() as u32;
     let color_map_off = nodata_off + layout.nodata_bytes() as u32;
     let arrays_off = color_map_off + layout.color_map_shorts as u32 * 2;
@@ -803,7 +835,7 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
     push_entry(&mut buf, 339, 3, samples as u32, format_value);
     push_entry(&mut buf, 33550, 12, 3, scale_off);
     push_entry(&mut buf, 33922, 12, 6, tiepoint_off);
-    push_entry(&mut buf, 34735, 3, GEO_KEY_SHORTS as u32, geokeys_off);
+    args.geo_tags.push_ifd_entries(&mut buf, geokeys_off);
     if let Some(text) = &layout.nodata {
         let count = text.len() as u32 + 1;
         let value = if layout.nodata_bytes() == 0 {
@@ -832,30 +864,7 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
         buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    // GeoKeyDirectory: header, then keys sorted by id
-    let geographic = (4000..=4999).contains(&args.params.epsg);
-    let model_type: u16 = if geographic { 2 } else { 1 };
-    let crs_key: u16 = if geographic { 2048 } else { 3072 };
-    for v in [
-        1u16,
-        1,
-        0,
-        3,
-        1024,
-        0,
-        1,
-        model_type,
-        1025,
-        0,
-        1,
-        1,
-        crs_key,
-        0,
-        1,
-        args.params.epsg,
-    ] {
-        push_u16(&mut buf, v);
-    }
+    args.geo_tags.push_blocks(&mut buf);
 
     if samples > 2 {
         for _ in 0..samples {
@@ -2134,14 +2143,16 @@ fn parse_ifd<R: RangeRead>(
     let tiepoint = ifd.entry(33922);
     let (pixel_width, pixel_height, meta) = match (full_resolution, scale, tiepoint) {
         (None, Some(scale), Some(tiepoint)) => {
-            let geo_keys = match ifd.entry(34735) {
-                Some(entry) => ifd.bytes(source, entry)?,
-                None => Vec::new(),
+            let tag_bytes = |tag: u16| match ifd.entry(tag) {
+                Some(entry) => ifd.bytes(source, entry),
+                None => Ok(Vec::new()),
             };
+            let geo_keys =
+                GeoKeyDirectory::read(&tag_bytes(34735)?, &tag_bytes(34736)?, &tag_bytes(34737)?)?;
             let meta = geo_metadata(
                 &ifd.bytes(source, scale)?,
                 &ifd.bytes(source, tiepoint)?,
-                &geo_keys,
+                geo_keys,
             );
             (meta.pixel_width, meta.pixel_height, Some(meta))
         }
@@ -2193,6 +2204,10 @@ fn parse_ifd<R: RangeRead>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    // 4-short header plus GTModelType, GTRasterType and the crs key
+    const GEO_KEY_SHORTS: usize = 4 + 3 * 4;
+    const GEO_BYTES: usize = GEO_ARRAY_BYTES + GEO_KEY_SHORTS * 2;
 
     fn test_raster(width: usize, height: usize) -> Raster {
         let mut data = vec![0.0; width * height];
@@ -2292,7 +2307,7 @@ mod tests {
             tile_width: 8,
             tile_height: 8,
             overview_levels: 1,
-            epsg: 4326,
+            geo_keys: GeoKeyDirectory::geographic(4326),
             origin_x: -180.0,
             origin_y: 90.0,
             pixel_width: 0.1,
@@ -2320,7 +2335,7 @@ mod tests {
             tile_width: 8,
             tile_height: 8,
             overview_levels: 0,
-            epsg: 32632,
+            geo_keys: GeoKeyDirectory::projected(32632),
             origin_x: 500000.0,
             origin_y: 5000000.0,
             pixel_width: 10.0,
@@ -2351,6 +2366,7 @@ mod tests {
             deflate: true,
             nodata: Some(0.0),
             format: SampleFormat::U16,
+            geo_keys: crate::geotiff::user_defined_lcc_keys(),
             ..CogParams::default()
         };
         let mut in_memory = io::Cursor::new(Vec::new());
@@ -2419,13 +2435,18 @@ mod tests {
         }
     }
 
-    fn write_test_cog(width: usize, height: usize, levels: u32, epsg: u16) -> (Raster, Vec<u8>) {
+    fn write_test_cog(
+        width: usize,
+        height: usize,
+        levels: u32,
+        geo_keys: GeoKeyDirectory,
+    ) -> (Raster, Vec<u8>) {
         let raster = test_raster(width, height);
         let params = CogParams {
             tile_width: 16,
             tile_height: 16,
             overview_levels: levels,
-            epsg,
+            geo_keys,
             origin_x: 10.0,
             origin_y: 50.0,
             pixel_width: 0.5,
@@ -2440,7 +2461,7 @@ mod tests {
 
     #[test]
     fn read_window_roundtrips_full_resolution() {
-        let (raster, bytes) = write_test_cog(100, 80, 2, 4326);
+        let (raster, bytes) = write_test_cog(100, 80, 2, GeoKeyDirectory::geographic(4326));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         let window = reader.read_window(0, 7, 5, 40, 30).unwrap();
         for row in 0..30 {
@@ -2457,7 +2478,7 @@ mod tests {
 
     #[test]
     fn read_window_overview_matches_generated() {
-        let (raster, bytes) = write_test_cog(64, 64, 1, 4326);
+        let (raster, bytes) = write_test_cog(64, 64, 1, GeoKeyDirectory::geographic(4326));
         let overviews = generate_overviews(&raster, 1);
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         assert_eq!(reader.levels().len(), 2);
@@ -2471,7 +2492,7 @@ mod tests {
 
     #[test]
     fn read_window_pads_outside_with_nan() {
-        let (_, bytes) = write_test_cog(20, 20, 0, 4326);
+        let (_, bytes) = write_test_cog(20, 20, 0, GeoKeyDirectory::geographic(4326));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         let window = reader.read_window(0, 10, 10, 20, 20).unwrap();
         assert!(!window.data()[0].is_nan());
@@ -2480,20 +2501,86 @@ mod tests {
 
     #[test]
     fn epsg_roundtrips_through_geokeys() {
-        let (_, bytes) = write_test_cog(20, 20, 0, 32632);
+        let (_, bytes) = write_test_cog(20, 20, 0, GeoKeyDirectory::projected(32632));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
-        assert_eq!(reader.meta().epsg, 32632);
+        assert_eq!(reader.meta().geo_keys.epsg(), Some(32632));
         assert!((reader.meta().origin_x - 10.0).abs() < 1e-12);
         assert!((reader.meta().pixel_width - 0.5).abs() < 1e-12);
 
-        let (_, bytes) = write_test_cog(20, 20, 0, 4326);
+        let (_, bytes) = write_test_cog(20, 20, 0, GeoKeyDirectory::geographic(4326));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
-        assert_eq!(reader.meta().epsg, 4326);
+        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
+    }
+
+    #[test]
+    fn user_defined_geokeys_land_on_every_level_and_survive_a_copy() {
+        let raster = test_raster(40, 40);
+        let params = CogParams {
+            tile_width: 16,
+            tile_height: 16,
+            overview_levels: 2,
+            geo_keys: crate::geotiff::user_defined_lcc_keys(),
+            ..CogParams::default()
+        };
+        let mut first = io::Cursor::new(Vec::new());
+        write_cog(&raster, &params, &mut first).unwrap();
+        let first = first.into_inner();
+
+        let chain = ifd_chain(&first);
+        assert_eq!(chain.len(), 3);
+        for ifd in &chain {
+            assert_eq!(
+                ifd.entry(34736).map(|(kind, count, _)| (kind, count)),
+                Some((12, 6))
+            );
+            let (kind, count, at) = ifd.entry(34737).expect("GeoAsciiParams");
+            assert_eq!((kind, count), (2, 19));
+            let at = at as usize;
+            assert_eq!(&first[at..at + 19], b"Daymet LCC|WGS 84|\0");
+        }
+
+        let reader = CogReader::open(first.as_slice()).unwrap();
+        assert_eq!(
+            reader.meta().geo_keys,
+            crate::geotiff::user_defined_lcc_keys()
+        );
+        assert_eq!(reader.meta().geo_keys.epsg(), None);
+        let window = reader.read_window(2, 0, 0, 10, 10).unwrap();
+        assert_eq!(window.width(), 10);
+
+        let copied = CogParams {
+            geo_keys: reader.meta().geo_keys.clone(),
+            ..params
+        };
+        let mut copy = io::Cursor::new(Vec::new());
+        write_cog(&raster, &copied, &mut copy).unwrap();
+        assert_eq!(copy.into_inner(), first, "a copy carries the same keys");
+    }
+
+    #[test]
+    fn write_cog_declares_pixel_is_area_when_the_keys_leave_it_out() {
+        let mut geo_keys = crate::geotiff::user_defined_lcc_keys();
+        geo_keys.keys.retain(|key| key.id != 1025);
+        let params = CogParams {
+            tile_width: 16,
+            tile_height: 16,
+            overview_levels: 0,
+            geo_keys,
+            ..CogParams::default()
+        };
+        let mut bytes = io::Cursor::new(Vec::new());
+        write_cog(&test_raster(20, 20), &params, &mut bytes).unwrap();
+        let reader = CogReader::open(bytes.get_ref().as_slice()).unwrap();
+        assert_eq!(
+            reader.meta().geo_keys,
+            crate::geotiff::user_defined_lcc_keys(),
+            "GTRasterTypeGeoKey comes back as PixelIsArea"
+        );
     }
 
     #[test]
     fn select_level_picks_coarsest_sufficient() {
-        let (_, bytes) = write_test_cog(128, 128, 3, 4326);
+        let (_, bytes) = write_test_cog(128, 128, 3, GeoKeyDirectory::geographic(4326));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         // levels at 0.5, 1.0, 2.0, 4.0
         assert_eq!(reader.select_level(0.5), 0);
@@ -2505,7 +2592,7 @@ mod tests {
 
     #[test]
     fn window_read_fetches_a_fraction_of_the_file() {
-        let (_, bytes) = write_test_cog(512, 512, 0, 4326);
+        let (_, bytes) = write_test_cog(512, 512, 0, GeoKeyDirectory::geographic(4326));
         let total = bytes.len();
         let reader = CogReader::open(RecordingReader {
             data: &bytes,
@@ -2523,7 +2610,7 @@ mod tests {
 
     #[test]
     fn overview_ifd_declares_scaled_pixel_size() {
-        let (_, bytes) = write_test_cog(64, 64, 2, 4326);
+        let (_, bytes) = write_test_cog(64, 64, 2, GeoKeyDirectory::geographic(4326));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         let widths: Vec<f64> = reader.levels().iter().map(|l| l.pixel_width).collect();
         assert_eq!(widths, vec![0.5, 1.0, 2.0]);
@@ -2762,7 +2849,7 @@ mod tests {
             tile_width: 16,
             tile_height: 16,
             overview_levels: 1,
-            epsg: 4326,
+            geo_keys: GeoKeyDirectory::geographic(4326),
             origin_x: 10.0,
             origin_y: 50.0,
             pixel_width: 0.5,
@@ -2847,7 +2934,7 @@ mod tests {
 
     #[test]
     fn single_band_agrees_through_both_paths() {
-        let (raster, bytes) = write_test_cog(64, 48, 1, 4326);
+        let (raster, bytes) = write_test_cog(64, 48, 1, GeoKeyDirectory::geographic(4326));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         let plain = reader.read_window(0, 3, 4, 20, 20).unwrap();
         let banded = reader.read_window_bands(0, 3, 4, 20, 20).unwrap();
@@ -3145,7 +3232,7 @@ mod tests {
             .collect();
         let tiff = build_bigtiff_u16(width as u32, height as u32, side as u32, &tiles);
         let reader = CogReader::open(tiff.as_slice()).unwrap();
-        assert_eq!(reader.meta().epsg, 4326);
+        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
         assert_eq!(reader.levels()[0].nodata(), Some(9999.0));
         let got = reader.read_window(0, 0, 0, width, height).unwrap();
         for (index, (&read, &stored)) in got.data().iter().zip(&values).enumerate() {
@@ -3247,7 +3334,7 @@ mod tests {
 
     #[test]
     fn only_overview_ifds_are_marked_reduced_resolution() {
-        let (_, bytes) = write_test_cog(100, 80, 3, 4326);
+        let (_, bytes) = write_test_cog(100, 80, 3, GeoKeyDirectory::geographic(4326));
         let chain = ifd_chain(&bytes);
         assert_eq!(chain.len(), 4, "full resolution plus three overviews");
 
@@ -3266,7 +3353,7 @@ mod tests {
 
     #[test]
     fn ifds_precede_all_tile_data_and_ascend() {
-        let (_, bytes) = write_test_cog(100, 80, 3, 4326);
+        let (_, bytes) = write_test_cog(100, 80, 3, GeoKeyDirectory::geographic(4326));
         let chain = ifd_chain(&bytes);
 
         assert_eq!(chain[0].offset, 8, "the main ifd follows the header");
@@ -3293,7 +3380,7 @@ mod tests {
 
     #[test]
     fn tile_data_runs_smallest_overview_first() {
-        let (_, bytes) = write_test_cog(100, 80, 3, 4326);
+        let (_, bytes) = write_test_cog(100, 80, 3, GeoKeyDirectory::geographic(4326));
         let chain = ifd_chain(&bytes);
         let starts: Vec<u32> = chain
             .iter()
@@ -3315,7 +3402,7 @@ mod tests {
 
     #[test]
     fn tiles_are_row_major_and_cover_each_level() {
-        let (_, bytes) = write_test_cog(100, 80, 2, 4326);
+        let (_, bytes) = write_test_cog(100, 80, 2, GeoKeyDirectory::geographic(4326));
         let chain = ifd_chain(&bytes);
         let sizes = [(100u32, 80u32), (50, 40), (25, 20)];
 
@@ -3340,7 +3427,7 @@ mod tests {
 
     #[test]
     fn geo_tags_land_on_every_level() {
-        let (_, bytes) = write_test_cog(100, 80, 2, 32632);
+        let (_, bytes) = write_test_cog(100, 80, 2, GeoKeyDirectory::projected(32632));
         let chain = ifd_chain(&bytes);
 
         for (level, ifd) in chain.iter().enumerate() {
@@ -3374,7 +3461,7 @@ mod tests {
 
     #[test]
     fn geographic_crs_uses_the_geographic_geo_keys() {
-        let (_, bytes) = write_test_cog(20, 20, 0, 4326);
+        let (_, bytes) = write_test_cog(20, 20, 0, GeoKeyDirectory::geographic(4326));
         let keys = ifd_chain(&bytes)[0].value(34735).unwrap() as usize;
         assert_eq!(u16_at(&bytes, keys + 14), 2, "geographic model type");
         assert_eq!(u16_at(&bytes, keys + 24), 2048, "GeographicTypeGeoKey");
@@ -3386,7 +3473,7 @@ mod tests {
             tile_width: 16,
             tile_height: 16,
             overview_levels: 1,
-            epsg: 4326,
+            geo_keys: GeoKeyDirectory::geographic(4326),
             nodata,
             ..CogParams::default()
         };
@@ -3467,7 +3554,7 @@ mod tests {
             tile_width: 16,
             tile_height: 16,
             overview_levels: 2,
-            epsg: 4326,
+            geo_keys: GeoKeyDirectory::geographic(4326),
             nodata,
             format,
             ..CogParams::default()
@@ -4456,7 +4543,7 @@ mod tests {
         assert_eq!(reader.meta().origin_y, 47.125);
         assert_eq!(reader.meta().pixel_width, 0.5);
         assert_eq!(reader.meta().pixel_height, 0.25);
-        assert_eq!(reader.meta().epsg, 4326);
+        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
 
         let area = build_gdal_shaped_tiff(&images, PIXEL_IS_AREA);
         let reader = CogReader::open(area.as_slice()).unwrap();
@@ -4486,7 +4573,7 @@ mod tests {
             tile_width: 16,
             tile_height: 16,
             overview_levels: 1,
-            epsg: 4326,
+            geo_keys: GeoKeyDirectory::geographic(4326),
             deflate: true,
             nodata: Some(-9999.0),
             ..CogParams::default()
