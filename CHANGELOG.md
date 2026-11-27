@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-27: `CogReader` reads ZSTD tiles and strips (TIFF compression
+  50000, GDAL's `COMPRESS=ZSTD`), with either predictor, through the pure
+  Rust `ruzstd` decoder. The minimum Rust version is 1.87, which `ruzstd`
+  0.9 needs.
 - 2026-11-27: `CogReader` reads band-interleaved files
   (PlanarConfiguration 2), which `gdal_translate` writes when its source is
   band-interleaved, as every single-band COG is. A window fetches each touched

@@ -5,7 +5,7 @@
 //! a [`RangeRead`] source fetches only the tiles a window touches, so a
 //! `Range`-request http transport streams remote files without downloading
 //! them. The read side covers real-world cogs and the striped GeoTIFFs
-//! `gdal_translate` writes by default: uncompressed, lzw or deflate
+//! `gdal_translate` writes by default: uncompressed, lzw, deflate or zstd
 //! tiles or strips, horizontal and floating-point predictors, integer and float
 //! sample types (decoded to f64, nodata mapped to NaN). The writer covers
 //! the same sample types through [`CogParams::format`], raw or deflate, and
@@ -1195,6 +1195,14 @@ fn decompressed_tile(compression: u16, bytes: Vec<u8>, expected: usize) -> Resul
             flate2::read::ZlibDecoder::new(bytes.as_slice()).read_to_end(&mut out)?;
             out
         }
+        // libtiff COMPRESSION_ZSTD
+        50000 => {
+            let mut out = Vec::with_capacity(expected);
+            ruzstd::decoding::FrameDecoder::new()
+                .decode_all_to_vec(&bytes, &mut out)
+                .map_err(|error| Error::Format(format!("zstd tile: {error}")))?;
+            out
+        }
         other => return Err(Error::Format(format!("compression {other} unsupported"))),
     };
     if raw.len() != expected {
@@ -1842,10 +1850,10 @@ fn parse_ifd<R: RangeRead>(
              and CogReader needs a tile or strip size above zero"
         )));
     }
-    if !matches!(compression, 1 | 5 | 8) {
+    if !matches!(compression, 1 | 5 | 8 | 50000) {
         return Err(Error::Format(format!(
-            "compression {compression} not supported, only uncompressed (1), lzw (5) and \
-             deflate (8)"
+            "compression {compression} not supported, only uncompressed (1), lzw (5), \
+             deflate (8) and zstd (50000)"
         )));
     }
     if samples == 0 {
@@ -2502,7 +2510,7 @@ mod tests {
     fn nodata_maps_to_nan_inline_and_stored() {
         // short ascii fits in the value field
         let vals: Vec<u16> = (0..256u16)
-            .map(|i| if i % 7 == 0 { 0 } else { i })
+            .map(|i| if i.is_multiple_of(7) { 0 } else { i })
             .collect();
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let tiff = build_test_tiff(16, 16, 16, 1, 1, 1, Some("0"), &raw);
@@ -2523,7 +2531,7 @@ mod tests {
         let tiff = build_test_tiff(16, 16, 32, 3, 1, 1, Some("-9999.25"), &raw);
         let got = read_all(&tiff, 16, 16);
         for (i, (g, v)) in got.iter().zip(&vals).enumerate() {
-            if i % 5 == 0 {
+            if i.is_multiple_of(5) {
                 assert!(g.is_nan());
             } else {
                 assert_eq!(*g, f64::from(*v));
@@ -3951,9 +3959,9 @@ mod tests {
 
     #[test]
     fn gdal_cog_layout_masks_every_band_of_every_level() {
-        let full_opaque = |col: u32, row: u32| (col + row) % 3 != 0;
-        let first_overview_opaque = |col: u32, _row: u32| col % 2 == 0;
-        let second_overview_opaque = |_col: u32, row: u32| row % 5 != 0;
+        let full_opaque = |col: u32, row: u32| !(col + row).is_multiple_of(3);
+        let first_overview_opaque = |col: u32, _row: u32| col.is_multiple_of(2);
+        let second_overview_opaque = |_col: u32, row: u32| !row.is_multiple_of(5);
         for mask_bits in [1, 8] {
             let tiff = build_masked_cog(&[
                 masked_cog_level((96, 64), 2, mask_bits, SampleFormat::U8, full_opaque),
@@ -4051,7 +4059,7 @@ mod tests {
 
     #[test]
     fn a_sparse_image_tile_under_a_stored_mask_reads_as_zero_where_opaque() {
-        let opaque = |col: u32, _row: u32| col % 2 == 0;
+        let opaque = |col: u32, _row: u32| col.is_multiple_of(2);
         let mut level = masked_cog_level((96, 64), 1, 1, SampleFormat::U8, opaque);
         level.image_tiles[1] = Vec::new();
         let tiff = build_masked_cog(&[level]);
@@ -4383,6 +4391,10 @@ mod tests {
         }
     }
 
+    fn zstd(bytes: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(bytes, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
     fn lzw(bytes: &[u8]) -> Vec<u8> {
         weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
             .encode(bytes)
@@ -4435,7 +4447,7 @@ mod tests {
     }
 
     #[test]
-    fn every_format_reads_typed_through_lzw_and_deflate_with_its_predictor() {
+    fn every_format_reads_typed_through_lzw_deflate_and_zstd_with_its_predictor() {
         let side = 16usize;
         for format in SampleFormat::ALL {
             // tiff predictor 2 differences whole integers, predictor 3 differences float bytes
@@ -4456,7 +4468,11 @@ mod tests {
                 let raw = typed_tile_bytes(std::slice::from_ref(&band), 0, 0, &params).unwrap();
                 let predicted = with_predictor(&raw, predictor, side, 1, format.bytes() as usize);
                 let nodata = params.nodata.map(nodata_text);
-                for (compression, stored) in [(5u16, lzw(&predicted)), (8u16, zlib(&predicted))] {
+                for (compression, stored) in [
+                    (5u16, lzw(&predicted)),
+                    (8u16, zlib(&predicted)),
+                    (50000u16, zstd(&predicted)),
+                ] {
                     let tiff = build_test_tiff(
                         side as u32,
                         side as u32,
@@ -4570,7 +4586,8 @@ mod tests {
         match compression {
             1 => predicted,
             5 => lzw(&predicted),
-            _ => zlib(&predicted),
+            8 => zlib(&predicted),
+            _ => zstd(&predicted),
         }
     }
 
@@ -4578,7 +4595,7 @@ mod tests {
     fn striped_tiffs_read_every_strip_including_a_short_last_one() {
         let (width, height, rows_per_strip) = (5usize, 7usize, 3usize);
         let values = u16_image(width, height);
-        for (compression, predictor) in [(1u16, 1u16), (5, 2), (8, 2)] {
+        for (compression, predictor) in [(1u16, 1u16), (5, 2), (8, 2), (50000, 2)] {
             // the last strip holds the one row left after two strips of three
             let strips: Vec<Vec<u8>> = values
                 .chunks(rows_per_strip * width)
@@ -4701,7 +4718,7 @@ mod tests {
 
     #[test]
     fn typed_reads_give_masked_pixels_the_sentinel_and_refuse_an_integer_mask_without_one() {
-        let opaque = |col: u32, row: u32| (col + row) % 3 != 0;
+        let opaque = |col: u32, row: u32| !(col + row).is_multiple_of(3);
         for format in SampleFormat::ALL {
             for nodata in [Some("0"), None] {
                 let what = format!("{} nodata {nodata:?}", format.name());

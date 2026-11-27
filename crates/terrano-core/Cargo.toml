@@ -11,6 +11,7 @@ rust-version.workspace = true
 thiserror = "2"
 flate2 = "1"
 weezl = "0.1"
+ruzstd = "0.9"
 
 [dev-dependencies]
 criterion.workspace = true

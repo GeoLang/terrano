@@ -114,7 +114,7 @@ pub fn reclassify(
     nodata: f64,
     classes: &[f64],
 ) -> Result<Vec<f64>, JsError> {
-    if classes.len() % 3 != 0 {
+    if !classes.len().is_multiple_of(3) {
         return Err(JsError::new(
             "classes must be flat (min, max, value) triples",
         ));
