@@ -929,6 +929,7 @@ pub trait RangeRead {
     }
 }
 
+#[cfg(any(unix, windows))]
 impl RangeRead for std::fs::File {
     #[cfg(unix)]
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
