@@ -4,8 +4,9 @@
 //! the start of the file, and reads them back windowed: [`CogReader`] over
 //! a [`RangeRead`] source fetches only the tiles a window touches, so a
 //! `Range`-request http transport streams remote files without downloading
-//! them. The read side covers real-world cogs: uncompressed, lzw or deflate
-//! tiles, horizontal and floating-point predictors, integer and float
+//! them. The read side covers real-world cogs and the striped GeoTIFFs
+//! `gdal_translate` writes by default: uncompressed, lzw or deflate
+//! tiles or strips, horizontal and floating-point predictors, integer and float
 //! sample types (decoded to f64, nodata mapped to NaN). The writer covers
 //! the same sample types through [`CogParams::format`], raw or deflate, and
 //! its output passes GDAL's `validate_cloud_optimized_geotiff.py`, which CI
@@ -985,11 +986,21 @@ pub struct CogLevel {
     nodata: Option<f64>,
     palette: Option<Vec<[u16; 3]>>,
     mask: Option<TransparencyMask>,
+    striped: bool,
 }
 
 impl CogLevel {
     fn tiles_across(&self) -> usize {
         self.width.div_ceil(self.tile_width)
+    }
+
+    fn stored_rows(&self, tile_row: usize) -> usize {
+        if !self.striped {
+            return self.tile_height;
+        }
+        // libtiff writes the last strip with only the rows left in the image
+        self.tile_height
+            .min(self.height - tile_row * self.tile_height)
     }
 
     pub fn sample_format(&self) -> SampleFormat {
@@ -1311,7 +1322,8 @@ impl<R: RangeRead> CogReader<R> {
             // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
             empty_tile: if l.nodata.is_some() { f64::NAN } else { 0.0 },
         };
-        let planes = self.read_planes(l, window, fill, |bytes| decode_tile(l, bytes))?;
+        let planes =
+            self.read_planes(l, window, fill, |bytes, rows| decode_tile(l, bytes, rows))?;
         let bands = planes
             .into_iter()
             .map(|plane| Raster::from_vec(cols, rows, plane, l.pixel_width, f64::NAN))
@@ -1358,8 +1370,8 @@ impl<R: RangeRead> CogReader<R> {
                     absent: f32::NAN,
                     empty_tile: if l.nodata.is_some() { f32::NAN } else { 0.0 },
                 };
-                let planes = self.read_planes(l, window, fill, |bytes| {
-                    let mut values = native_samples::<f32>(&unpacked_tile(l, bytes)?);
+                let planes = self.read_planes(l, window, fill, |bytes, rows| {
+                    let mut values = native_samples::<f32>(&unpacked_tile(l, bytes, rows)?);
                     blank_declared_nodata(&mut values, l.nodata, f32::NAN);
                     Ok(values)
                 })?;
@@ -1400,8 +1412,8 @@ impl<R: RangeRead> CogReader<R> {
             absent,
             empty_tile: absent,
         };
-        let planes = self.read_planes(l, window, fill, |bytes| {
-            Ok(native_samples::<T>(&unpacked_tile(l, bytes)?))
+        let planes = self.read_planes(l, window, fill, |bytes, rows| {
+            Ok(native_samples::<T>(&unpacked_tile(l, bytes, rows)?))
         })?;
         planes
             .into_iter()
@@ -1417,7 +1429,7 @@ impl<R: RangeRead> CogReader<R> {
         l: &CogLevel,
         window: PixelWindow,
         fill: PlaneFill<T>,
-        decode: impl Fn(Vec<u8>) -> Result<Vec<T>, Error>,
+        decode: impl Fn(Vec<u8>, usize) -> Result<Vec<T>, Error>,
     ) -> Result<Vec<Vec<T>>, Error> {
         let PixelWindow {
             col0,
@@ -1462,7 +1474,7 @@ impl<R: RangeRead> CogReader<R> {
                     let bytes = stored_images
                         .next()
                         .expect("read_ranges returns one result per range");
-                    decode(bytes)?
+                    decode(bytes, l.stored_rows(tr))?
                 };
                 if let (Some(mask), Some(stored)) = (&l.mask, stored_masks.next()) {
                     blank_masked_pixels(l, mask, stored, &mut values, fill.absent)?;
@@ -1482,9 +1494,9 @@ impl<R: RangeRead> CogReader<R> {
     }
 }
 
-fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, Error> {
     let sample = (l.bits / 8) as usize;
-    let expected = l.tile_width * l.tile_height * l.samples * sample;
+    let expected = l.tile_width * rows * l.samples * sample;
     let mut raw = decompressed_tile(l.compression, bytes, expected)?;
     match l.predictor {
         1 => {}
@@ -1495,8 +1507,8 @@ fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
     Ok(raw)
 }
 
-fn decode_tile(l: &CogLevel, bytes: Vec<u8>) -> Result<Vec<f64>, Error> {
-    let mut values = widen(&unpacked_tile(l, bytes)?, l.sample_format());
+fn decode_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<f64>, Error> {
+    let mut values = widen(&unpacked_tile(l, bytes, rows)?, l.sample_format());
     blank_declared_nodata(&mut values, l.nodata, f64::NAN);
     Ok(values)
 }
@@ -1710,6 +1722,8 @@ fn parse_ifd<R: RangeRead>(
     let (mut width, mut height, mut tile_w, mut tile_h) = (0usize, 0usize, 0usize, 0usize);
     let (mut compression, mut bits, mut format, mut samples) = (1u32, 64u32, 3u32, 1u32);
     let (mut predictor, mut planar) = (1u32, 1u32);
+    // tiff RowsPerStrip defaults to 2^32 - 1, one strip for the whole image
+    let mut rows_per_strip = u32::MAX;
     let mut bits_entry = ShortList::default();
     let mut format_entry = ShortList::default();
     let (mut scale_at, mut tiepoint_at) = (0u32, 0u32);
@@ -1729,6 +1743,7 @@ fn parse_ifd<R: RangeRead>(
             258 => bits_entry = ShortList::at(block, e, entry_count),
             259 => compression = value & 0xffff,
             277 => samples = value & 0xffff,
+            278 => rows_per_strip = value,
             284 => planar = value & 0xffff,
             317 => predictor = value & 0xffff,
             320 => {
@@ -1777,10 +1792,16 @@ fn parse_ifd<R: RangeRead>(
     if width == 0 || height == 0 {
         return Err(Error::Format("ifd missing width/height".into()));
     }
+    let striped = tile_w == 0 && tile_h == 0;
+    if striped {
+        tile_w = width;
+        tile_h = (rows_per_strip as usize).min(height);
+    }
     if tile_w == 0 || tile_h == 0 {
-        return Err(Error::Format(
-            "not a tiled tiff, stripped files are read whole via read_geotiff".into(),
-        ));
+        return Err(Error::Format(format!(
+            "ifd has TileWidth {tile_w}, TileLength {tile_h} and RowsPerStrip {rows_per_strip}, \
+             and CogReader needs a tile or strip size above zero"
+        )));
     }
     if !matches!(compression, 1 | 5 | 8) {
         return Err(Error::Format(format!(
@@ -1839,13 +1860,15 @@ fn parse_ifd<R: RangeRead>(
         Some(read_color_map(source, color_map_at, color_map_count, bits)?)
     };
 
-    let tile_offsets = tile_array(source, block, count, 324)?;
-    let tile_byte_counts = tile_array(source, block, count, 325)?;
+    // tiff StripOffsets and StripByteCounts, or TileOffsets and TileByteCounts
+    let (offsets_tag, byte_counts_tag) = if striped { (273, 279) } else { (324, 325) };
+    let tile_offsets = tile_array(source, block, count, offsets_tag)?;
+    let tile_byte_counts = tile_array(source, block, count, byte_counts_tag)?;
     let expected_tiles = width.div_ceil(tile_w) * height.div_ceil(tile_h);
     if tile_offsets.len() != expected_tiles || tile_byte_counts.len() != expected_tiles {
         return Err(Error::Format(format!(
-            "{} tile offsets and {} tile byte counts do not match image geometry \
-             ({expected_tiles} tiles)",
+            "{} block offsets and {} block byte counts do not match image geometry \
+             ({expected_tiles} blocks)",
             tile_offsets.len(),
             tile_byte_counts.len()
         )));
@@ -1899,6 +1922,7 @@ fn parse_ifd<R: RangeRead>(
             nodata,
             palette,
             mask: None,
+            striped,
         },
         meta,
     ))
@@ -4332,6 +4356,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build_striped_u16_tiff(
+        width: u32,
+        height: u32,
+        rows_per_strip: Option<u32>,
+        compression: u16,
+        predictor: u16,
+        strips: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let n: u32 = if rows_per_strip.is_some() { 14 } else { 13 };
+        let aux = 8 + 2 + n * 12 + 4;
+        let (scale_off, tp_off, gk_off, arrays_off) = (aux, aux + 24, aux + 72, aux + 88);
+        let strip_count = strips.len() as u32;
+        let mut data_off = if strip_count == 1 {
+            arrays_off
+        } else {
+            arrays_off + strip_count * 8
+        };
+        let mut offsets = Vec::new();
+        for strip in strips {
+            offsets.push(data_off);
+            data_off += strip.len() as u32;
+        }
+        let byte_counts: Vec<u32> = strips.iter().map(|strip| strip.len() as u32).collect();
+        let (offsets_value, counts_value) = if strip_count == 1 {
+            (offsets[0], byte_counts[0])
+        } else {
+            (arrays_off, arrays_off + strip_count * 4)
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        push_u16(&mut buf, 42);
+        push_u32(&mut buf, 8);
+        push_u16(&mut buf, n as u16);
+        push_entry(&mut buf, 256, 3, 1, width);
+        push_entry(&mut buf, 257, 3, 1, height);
+        push_entry(&mut buf, 258, 3, 1, 16);
+        push_entry(&mut buf, 259, 3, 1, u32::from(compression));
+        push_entry(&mut buf, 262, 3, 1, 1);
+        push_entry(&mut buf, 273, 4, strip_count, offsets_value);
+        push_entry(&mut buf, 277, 3, 1, 1);
+        if let Some(rows) = rows_per_strip {
+            push_entry(&mut buf, 278, 4, 1, rows);
+        }
+        push_entry(&mut buf, 279, 4, strip_count, counts_value);
+        push_entry(&mut buf, 317, 3, 1, u32::from(predictor));
+        push_entry(&mut buf, 339, 3, 1, 1);
+        push_entry(&mut buf, 33550, 12, 3, scale_off);
+        push_entry(&mut buf, 33922, 12, 6, tp_off);
+        push_entry(&mut buf, 34735, 3, 8, gk_off);
+        push_u32(&mut buf, 0);
+
+        for v in [1.0f64, 1.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 0.0, 5.0, 55.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1, 0, 1, 2048, 0, 1, 4326] {
+            push_u16(&mut buf, v);
+        }
+        if strip_count > 1 {
+            for value in offsets.iter().chain(&byte_counts) {
+                push_u32(&mut buf, *value);
+            }
+        }
+        for strip in strips {
+            buf.extend_from_slice(strip);
+        }
+        buf
+    }
+
+    fn u16_image(width: usize, height: usize) -> Vec<u16> {
+        (0..width * height)
+            .map(|i| 1000 + (i * 37 % 211) as u16)
+            .collect()
+    }
+
+    fn stored_strip(values: &[u16], width: usize, compression: u16, predictor: u16) -> Vec<u8> {
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let predicted = if predictor == 2 {
+            with_predictor(&raw, 2, width, 2)
+        } else {
+            raw
+        };
+        match compression {
+            1 => predicted,
+            5 => lzw(&predicted),
+            _ => zlib(&predicted),
+        }
+    }
+
+    #[test]
+    fn striped_tiffs_read_every_strip_including_a_short_last_one() {
+        let (width, height, rows_per_strip) = (5usize, 7usize, 3usize);
+        let values = u16_image(width, height);
+        for (compression, predictor) in [(1u16, 1u16), (5, 2), (8, 2)] {
+            // the last strip holds the one row left after two strips of three
+            let strips: Vec<Vec<u8>> = values
+                .chunks(rows_per_strip * width)
+                .map(|strip| stored_strip(strip, width, compression, predictor))
+                .collect();
+            assert_eq!(strips.len(), 3);
+            let tiff = build_striped_u16_tiff(
+                width as u32,
+                height as u32,
+                Some(rows_per_strip as u32),
+                compression,
+                predictor,
+                &strips,
+            );
+            let reader = CogReader::open(tiff.as_slice()).unwrap();
+            let level = &reader.levels()[0];
+            assert_eq!(
+                (level.tile_width, level.tile_height),
+                (width, rows_per_strip)
+            );
+
+            let whole = reader.read_window(0, 0, 0, width, height).unwrap();
+            let want: Vec<f64> = values.iter().map(|&v| f64::from(v)).collect();
+            assert_eq!(whole.data(), want.as_slice(), "compression {compression}");
+
+            // rows 2 to 6 cross all three strips
+            let window = reader.read_window_typed(0, 1, 2, 3, 5).unwrap();
+            let TypedBand::U16 { samples, .. } = &window[0] else {
+                panic!("a 16 bit unsigned tiff reads as U16");
+            };
+            for row in 0..5 {
+                for col in 0..3 {
+                    assert_eq!(
+                        samples.values()[row * 3 + col],
+                        values[(row + 2) * width + col + 1],
+                        "compression {compression} row {row} col {col}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_striped_tiff_without_rows_per_strip_is_one_strip() {
+        let (width, height) = (6usize, 4usize);
+        let values = u16_image(width, height);
+        let strip = stored_strip(&values, width, 8, 2);
+        let tiff = build_striped_u16_tiff(width as u32, height as u32, None, 8, 2, &[strip]);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        assert_eq!(reader.levels()[0].tile_height, height);
+        let got = read_all(&tiff, width, height);
+        let want: Vec<f64> = values.iter().map(|&v| f64::from(v)).collect();
+        assert_eq!(got, want);
     }
 
     fn same_value(got: f64, want: f64) -> bool {

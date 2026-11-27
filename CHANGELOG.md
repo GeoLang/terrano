@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-27: `CogReader` opens striped GeoTIFFs, the layout
+  `gdal_translate` writes by default. Each strip reads as a block one image
+  wide and RowsPerStrip tall, through the same compressions and predictors
+  as tiles, and a window fetches only the strips it touches.
 - 2026-11-26: `TypedBand` holds one band in its file's sample format: a
   `SampleGrid<T>` plus an optional sentinel for each integer format, a
   `SampleGrid<f32>` with NaN as absent, or a `Raster` for f64.
