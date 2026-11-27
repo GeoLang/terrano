@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-27: `CogReader` reads JPEG tiles and strips (TIFF compression 7,
+  GDAL's `COMPRESS=JPEG`) of 8 bit greyscale, RGB or YCbCr samples, joining
+  the shared JPEGTables to each block and returning YCbCr as RGB the way GDAL
+  does, and WebP tiles and strips (TIFF compression 50001, GDAL's
+  `COMPRESS=WEBP`), lossy or lossless with 3 or 4 bands, through the pure Rust
+  `zune-jpeg` and `image-webp` decoders. 12 bit JPEG and a predictor with
+  either compression are errors at open.
+- 2026-11-27: terrano-core's `turbojpeg` feature, off by default, decodes
+  JPEG tiles and strips through libjpeg-turbo with fancy upsampling and the
+  accurate integer DCT, so native builds read JPEG COGs as GDAL does. Without
+  it zune-jpeg decodes them, and YCbCr pixels can differ from GDAL's by a few
+  levels. The feature builds libjpeg-turbo from source and needs cmake and a
+  C compiler, plus nasm on x86_64 for the SIMD code.
 - 2026-11-27: `CogReader` opens BigTIFF (TIFF version 43), which GDAL writes
   for outputs past 4 GB or with `BIGTIFF=YES`: 8 byte entry counts, value
   fields and offsets, and LONG8 tile and strip offsets.

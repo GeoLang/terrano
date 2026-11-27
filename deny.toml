@@ -27,6 +27,7 @@ allow = [
 confidence-threshold = 0.8
 exceptions = [
     { allow = ["ISC", "MIT", "OpenSSL"], crate = "ring" },
+    { allow = ["IJG"], crate = "jpeg-encoder" },
 ]
 
 [[licenses.clarify]]
