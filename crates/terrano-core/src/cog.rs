@@ -12,8 +12,9 @@
 //! its output passes GDAL's `validate_cloud_optimized_geotiff.py`, which CI
 //! runs on every push via the `validation_cog` example.
 //!
-//! Multi-band files are pixel-interleaved (PlanarConfiguration 1) and go
-//! through [`write_cog_bands`] and [`CogReader::read_window_bands`]. The
+//! [`write_cog_bands`] writes multi-band files pixel-interleaved
+//! (PlanarConfiguration 1), and [`CogReader::read_window_bands`] reads them
+//! pixel- or band-interleaved (PlanarConfiguration 2). The
 //! single-band [`write_cog`] and [`CogReader::read_window`] are the
 //! one-band case of the same pipeline.
 //!
@@ -987,11 +988,24 @@ pub struct CogLevel {
     palette: Option<Vec<[u16; 3]>>,
     mask: Option<TransparencyMask>,
     striped: bool,
+    band_interleaved: bool,
 }
 
 impl CogLevel {
     fn tiles_across(&self) -> usize {
         self.width.div_ceil(self.tile_width)
+    }
+
+    fn block_planes(&self) -> usize {
+        if self.band_interleaved {
+            self.samples
+        } else {
+            1
+        }
+    }
+
+    fn block_samples(&self) -> usize {
+        self.samples / self.block_planes()
     }
 
     fn stored_rows(&self, tile_row: usize) -> usize {
@@ -1215,6 +1229,18 @@ fn blank_masked_pixels<T: Copy>(
         }
     }
     Ok(())
+}
+
+fn pixel_interleaved<T: Copy>(mut planes: Vec<Vec<T>>) -> Vec<T> {
+    if planes.len() == 1 {
+        return planes.pop().expect("one plane");
+    }
+    let pixels = planes[0].len();
+    let mut values = Vec::with_capacity(pixels * planes.len());
+    for pixel in 0..pixels {
+        values.extend(planes.iter().map(|plane| plane[pixel]));
+    }
+    values
 }
 
 impl<R: RangeRead> CogReader<R> {
@@ -1441,6 +1467,7 @@ impl<R: RangeRead> CogReader<R> {
         if col0 < l.width && row0 < l.height && cols > 0 && rows > 0 {
             let last_col = (col0 + cols - 1).min(l.width - 1);
             let last_row = (row0 + rows - 1).min(l.height - 1);
+            let blocks_per_plane = l.tiles_across() * l.height.div_ceil(l.tile_height);
             let mut tiles = Vec::new();
             let mut ranges = Vec::new();
             let mut mask_ranges = Vec::new();
@@ -1455,8 +1482,11 @@ impl<R: RangeRead> CogReader<R> {
                         mask_ranges.push((mask.tile_offsets[idx], mask.tile_byte_counts[idx]));
                     }
                     tiles.push((tc, tr));
-                    if l.tile_byte_counts[idx] != 0 {
-                        ranges.push((l.tile_offsets[idx], l.tile_byte_counts[idx]));
+                    for plane in 0..l.block_planes() {
+                        let block = plane * blocks_per_plane + idx;
+                        if l.tile_byte_counts[block] != 0 {
+                            ranges.push((l.tile_offsets[block], l.tile_byte_counts[block]));
+                        }
                     }
                 }
             }
@@ -1468,14 +1498,21 @@ impl<R: RangeRead> CogReader<R> {
             let mut stored_masks = fetched.split_off(stored_image_count).into_iter();
             let mut stored_images = fetched.into_iter();
             for (tc, tr) in tiles {
-                let mut values = if l.tile_byte_counts[tr * l.tiles_across() + tc] == 0 {
-                    vec![fill.empty_tile; l.tile_width * l.tile_height * l.samples]
-                } else {
-                    let bytes = stored_images
-                        .next()
-                        .expect("read_ranges returns one result per range");
-                    decode(bytes, l.stored_rows(tr))?
-                };
+                let idx = tr * l.tiles_across() + tc;
+                let stored_rows = l.stored_rows(tr);
+                let mut planes = Vec::with_capacity(l.block_planes());
+                for plane in 0..l.block_planes() {
+                    let values = if l.tile_byte_counts[plane * blocks_per_plane + idx] == 0 {
+                        vec![fill.empty_tile; l.tile_width * stored_rows * l.block_samples()]
+                    } else {
+                        let bytes = stored_images
+                            .next()
+                            .expect("read_ranges returns one result per range");
+                        decode(bytes, stored_rows)?
+                    };
+                    planes.push(values);
+                }
+                let mut values = pixel_interleaved(planes);
                 if let (Some(mask), Some(stored)) = (&l.mask, stored_masks.next()) {
                     blank_masked_pixels(l, mask, stored, &mut values, fill.absent)?;
                 }
@@ -1496,12 +1533,13 @@ impl<R: RangeRead> CogReader<R> {
 
 fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, Error> {
     let sample = (l.bits / 8) as usize;
-    let expected = l.tile_width * rows * l.samples * sample;
+    let samples = l.block_samples();
+    let expected = l.tile_width * rows * samples * sample;
     let mut raw = decompressed_tile(l.compression, bytes, expected)?;
     match l.predictor {
         1 => {}
-        2 => undo_horizontal(&mut raw, l.tile_width * l.samples, l.samples, l.bits),
-        3 => raw = undo_fp(&raw, l.tile_width * l.samples, sample),
+        2 => undo_horizontal(&mut raw, l.tile_width * samples, samples, l.bits),
+        3 => raw = undo_fp(&raw, l.tile_width * samples, samples, sample),
         other => return Err(Error::Format(format!("predictor {other} unsupported"))),
     }
     Ok(raw)
@@ -1559,13 +1597,14 @@ fn undo_horizontal(raw: &mut [u8], count: usize, spp: usize, bits: u32) {
 
 /// undo the floating-point predictor (3): per row, cumulative byte sum,
 /// then reassemble from byte planes stored most significant first
-fn undo_fp(raw: &[u8], count: usize, sample: usize) -> Vec<u8> {
+fn undo_fp(raw: &[u8], count: usize, spp: usize, sample: usize) -> Vec<u8> {
     let mut out = vec![0u8; raw.len()];
     let stride = count * sample;
     for (r, row) in raw.chunks_exact(stride).enumerate() {
         let mut planes = row.to_vec();
-        for i in 1..stride {
-            planes[i] = planes[i].wrapping_add(planes[i - 1]);
+        // libtiff fpAcc adds each byte to the byte one pixel back, spp bytes earlier
+        for i in spp..stride {
+            planes[i] = planes[i].wrapping_add(planes[i - spp]);
         }
         for i in 0..count {
             for k in 0..sample {
@@ -1812,10 +1851,10 @@ fn parse_ifd<R: RangeRead>(
     if samples == 0 {
         return Err(Error::Format("SamplesPerPixel is 0".into()));
     }
-    if samples > 1 && planar != 1 {
-        return Err(Error::Format(
-            "only pixel-interleaved (PlanarConfiguration 1) cogs supported".into(),
-        ));
+    if !matches!(planar, 1 | 2) {
+        return Err(Error::Format(format!(
+            "PlanarConfiguration {planar}, and tiff defines only 1 and 2"
+        )));
     }
     let known = matches!(
         (format, bits),
@@ -1864,7 +1903,14 @@ fn parse_ifd<R: RangeRead>(
     let (offsets_tag, byte_counts_tag) = if striped { (273, 279) } else { (324, 325) };
     let tile_offsets = tile_array(source, block, count, offsets_tag)?;
     let tile_byte_counts = tile_array(source, block, count, byte_counts_tag)?;
-    let expected_tiles = width.div_ceil(tile_w) * height.div_ceil(tile_h);
+    let band_interleaved = planar == 2 && samples > 1;
+    // tiff PlanarConfiguration 2 lists every block of the first band, then every block of the next
+    let planes = if band_interleaved {
+        samples as usize
+    } else {
+        1
+    };
+    let expected_tiles = width.div_ceil(tile_w) * height.div_ceil(tile_h) * planes;
     if tile_offsets.len() != expected_tiles || tile_byte_counts.len() != expected_tiles {
         return Err(Error::Format(format!(
             "{} block offsets and {} block byte counts do not match image geometry \
@@ -1923,6 +1969,7 @@ fn parse_ifd<R: RangeRead>(
             palette,
             mask: None,
             striped,
+            band_interleaved,
         },
         meta,
     ))
@@ -2616,14 +2663,28 @@ mod tests {
         bits: &[u16],
         formats: &[u16],
         planar: u16,
-        tile: &[u8],
+        predictor: u16,
+        blocks: &[Vec<u8>],
     ) -> Vec<u8> {
         let samples = bits.len() as u32;
-        let n: u32 = 15;
+        let block_count = blocks.len() as u32;
+        let n: u32 = 16;
         let aux = 8 + 2 + n * 12 + 4;
         let (scale_off, tp_off, gk_off) = (aux, aux + 24, aux + 72);
         let arrays_off = aux + 88;
-        let tile_off = arrays_off + if samples > 2 { samples * 4 } else { 0 };
+        let block_arrays_off = arrays_off + if samples > 2 { samples * 4 } else { 0 };
+        let mut data_off = block_arrays_off + if block_count > 1 { block_count * 8 } else { 0 };
+        let mut offsets = Vec::new();
+        for block in blocks {
+            offsets.push(data_off);
+            data_off += block.len() as u32;
+        }
+        let byte_counts: Vec<u32> = blocks.iter().map(|block| block.len() as u32).collect();
+        let (offsets_value, counts_value) = if block_count == 1 {
+            (offsets[0], byte_counts[0])
+        } else {
+            (block_arrays_off, block_arrays_off + block_count * 4)
+        };
         let pack = |v: &[u16]| -> u32 {
             let hi = v.get(1).copied().unwrap_or(0);
             u32::from(v[0]) | (u32::from(hi) << 16)
@@ -2642,10 +2703,11 @@ mod tests {
         push_entry(&mut buf, 262, 3, 1, 1);
         push_entry(&mut buf, 277, 3, 1, samples);
         push_entry(&mut buf, 284, 3, 1, u32::from(planar));
+        push_entry(&mut buf, 317, 3, 1, u32::from(predictor));
         push_entry(&mut buf, 322, 3, 1, width);
         push_entry(&mut buf, 323, 3, 1, height);
-        push_entry(&mut buf, 324, 4, 1, tile_off);
-        push_entry(&mut buf, 325, 4, 1, tile.len() as u32);
+        push_entry(&mut buf, 324, 4, block_count, offsets_value);
+        push_entry(&mut buf, 325, 4, block_count, counts_value);
         let formats_value = if samples > 2 {
             arrays_off + samples * 2
         } else {
@@ -2671,7 +2733,14 @@ mod tests {
                 push_u16(&mut buf, *v);
             }
         }
-        buf.extend_from_slice(tile);
+        if block_count > 1 {
+            for value in offsets.iter().chain(&byte_counts) {
+                push_u32(&mut buf, *value);
+            }
+        }
+        for block in blocks {
+            buf.extend_from_slice(block);
+        }
         buf
     }
 
@@ -2688,7 +2757,7 @@ mod tests {
                 raw.extend_from_slice(&band[p].to_le_bytes());
             }
         }
-        let tiff = build_banded_tiff(16, 16, &[16; 3], &[1; 3], 1, &raw);
+        let tiff = build_banded_tiff(16, 16, &[16; 3], &[1; 3], 1, 1, &[raw]);
         let reader = CogReader::open(tiff.as_slice()).unwrap();
         let got = reader.read_window_bands(0, 0, 0, 16, 16).unwrap();
         assert_eq!(got.band_count(), 3);
@@ -2709,23 +2778,71 @@ mod tests {
     fn mismatched_sample_layouts_error_at_open() {
         let raw = vec![0u8; 16 * 16 * 2 * 8];
         // two samples, one 64-bit and one 32-bit, packed in the value field
-        let tiff = build_banded_tiff(16, 16, &[64, 32], &[3, 3], 1, &raw);
+        let tiff = build_banded_tiff(16, 16, &[64, 32], &[3, 3], 1, 1, &[raw]);
         let err = open_err(&tiff);
         assert!(err.contains("BitsPerSample"), "{err}");
 
         // three samples, formats read from the offset array
         let raw = vec![0u8; 16 * 16 * 3 * 8];
-        let tiff = build_banded_tiff(16, 16, &[64; 3], &[3, 3, 1], 1, &raw);
+        let tiff = build_banded_tiff(16, 16, &[64; 3], &[3, 3, 1], 1, 1, &[raw]);
         let err = open_err(&tiff);
         assert!(err.contains("SampleFormat"), "{err}");
     }
 
     #[test]
-    fn band_interleaved_planar_config_is_rejected() {
-        let raw = vec![0u8; 16 * 16 * 2 * 8];
-        let tiff = build_banded_tiff(16, 16, &[64; 2], &[3; 2], 2, &raw);
-        let err = open_err(&tiff);
-        assert!(err.contains("PlanarConfiguration"), "{err}");
+    fn band_interleaved_tiles_read_each_band_from_its_own_block() {
+        let pixels = 16 * 16;
+        let bands: Vec<Vec<u16>> = (0..3)
+            .map(|b| (0..pixels).map(|i| (i * 7 + b * 3000) as u16).collect())
+            .collect();
+        let blocks: Vec<Vec<u8>> = bands
+            .iter()
+            .map(|band| band.iter().flat_map(|v| v.to_le_bytes()).collect())
+            .collect();
+        let tiff = build_banded_tiff(16, 16, &[16; 3], &[1; 3], 2, 1, &blocks);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        let got = reader.read_window_typed(0, 3, 5, 10, 9).unwrap();
+        assert_eq!(got.len(), 3);
+        for (b, band) in bands.iter().enumerate() {
+            let TypedBand::U16 { samples, .. } = &got[b] else {
+                panic!("a 16 bit unsigned tiff reads as U16");
+            };
+            for row in 0..9 {
+                for col in 0..10 {
+                    assert_eq!(
+                        samples.values()[row * 10 + col],
+                        band[(row + 5) * 16 + col + 3],
+                        "band {b} row {row} col {col}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_floating_point_predictor_over_pixel_interleaved_bands_reads_each_band() {
+        let (side, bands) = (16usize, 3usize);
+        let values: Vec<f32> = (0..side * side * bands)
+            .map(|i| (i as f32 * 0.37).sin() * 900.0 + (i % bands) as f32 * 2000.0)
+            .collect();
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tile = with_predictor(&raw, 3, side, bands, 4);
+        let tiff = build_banded_tiff(16, 16, &[32; 3], &[3; 3], 1, 3, &[tile]);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        let got = reader.read_window_bands(0, 0, 0, side, side).unwrap();
+        for band in 0..bands {
+            let want: Vec<f64> = values
+                .iter()
+                .skip(band)
+                .step_by(bands)
+                .map(|&v| f64::from(v))
+                .collect();
+            assert_eq!(
+                got.band(band).unwrap().data(),
+                want.as_slice(),
+                "band {band}"
+            );
+        }
     }
 
     // --- cloud optimized layout ---
@@ -4272,8 +4389,15 @@ mod tests {
             .unwrap()
     }
 
-    fn with_predictor(raw: &[u8], predictor: u16, width: usize, sample_bytes: usize) -> Vec<u8> {
-        let row_bytes = width * sample_bytes;
+    fn with_predictor(
+        raw: &[u8],
+        predictor: u16,
+        width: usize,
+        samples_per_pixel: usize,
+        sample_bytes: usize,
+    ) -> Vec<u8> {
+        let values_per_row = width * samples_per_pixel;
+        let row_bytes = values_per_row * sample_bytes;
         let mut out = Vec::with_capacity(raw.len());
         for row in raw.chunks_exact(row_bytes) {
             if predictor == 2 {
@@ -4286,23 +4410,23 @@ mod tests {
                     })
                     .collect();
                 for (index, &sample) in samples.iter().enumerate() {
-                    let difference = if index == 0 {
+                    let difference = if index < samples_per_pixel {
                         sample
                     } else {
-                        sample.wrapping_sub(samples[index - 1])
+                        sample.wrapping_sub(samples[index - samples_per_pixel])
                     };
                     out.extend_from_slice(&difference.to_le_bytes()[..sample_bytes]);
                 }
             } else {
-                // byte planes, most significant first, then forward differencing
+                // byte planes, most significant first, then forward differencing one pixel back
                 let mut planes = vec![0u8; row_bytes];
                 for (index, sample) in row.chunks_exact(sample_bytes).enumerate() {
                     for plane in 0..sample_bytes {
-                        planes[plane * width + index] = sample[sample_bytes - 1 - plane];
+                        planes[plane * values_per_row + index] = sample[sample_bytes - 1 - plane];
                     }
                 }
-                for index in (1..row_bytes).rev() {
-                    planes[index] = planes[index].wrapping_sub(planes[index - 1]);
+                for index in (samples_per_pixel..row_bytes).rev() {
+                    planes[index] = planes[index].wrapping_sub(planes[index - samples_per_pixel]);
                 }
                 out.extend_from_slice(&planes);
             }
@@ -4330,7 +4454,7 @@ mod tests {
                 };
                 let band = pattern_band(format, (side, side), 11, params.nodata);
                 let raw = typed_tile_bytes(std::slice::from_ref(&band), 0, 0, &params).unwrap();
-                let predicted = with_predictor(&raw, predictor, side, format.bytes() as usize);
+                let predicted = with_predictor(&raw, predictor, side, 1, format.bytes() as usize);
                 let nodata = params.nodata.map(nodata_text);
                 for (compression, stored) in [(5u16, lzw(&predicted)), (8u16, zlib(&predicted))] {
                     let tiff = build_test_tiff(
@@ -4439,7 +4563,7 @@ mod tests {
     fn stored_strip(values: &[u16], width: usize, compression: u16, predictor: u16) -> Vec<u8> {
         let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let predicted = if predictor == 2 {
-            with_predictor(&raw, 2, width, 2)
+            with_predictor(&raw, 2, width, 1, 2)
         } else {
             raw
         };

@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-27: `CogReader` reads band-interleaved files
+  (PlanarConfiguration 2), which `gdal_translate` writes when its source is
+  band-interleaved, as every single-band COG is. A window fetches each touched
+  block once per band.
 - 2026-11-27: `CogReader` opens striped GeoTIFFs, the layout
   `gdal_translate` writes by default. Each strip reads as a block one image
   wide and RowsPerStrip tall, through the same compressions and predictors
@@ -64,6 +68,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-11-27: `CogReader` undoes the floating-point predictor on
+  pixel-interleaved multi-band files as libtiff does, adding each byte to the
+  byte one pixel back. Every pixel of such a file used to read wrong.
 - 2026-11-26: `fill_sinks` raises a filled or flat cell to `f64::next_up` of
   the cell it spills into (Barnes, Lehman and Mulla's epsilon priority flood)
   instead of to the same level, so `flow_direction` gives it a direction and
