@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-27: `CogReader` opens BigTIFF (TIFF version 43), which GDAL writes
+  for outputs past 4 GB or with `BIGTIFF=YES`: 8 byte entry counts, value
+  fields and offsets, and LONG8 tile and strip offsets.
 - 2026-11-27: `CogReader` reads ZSTD tiles and strips (TIFF compression
   50000, GDAL's `COMPRESS=ZSTD`), with either predictor, through the pure
   Rust `ruzstd` decoder. The minimum Rust version is 1.87, which `ruzstd`

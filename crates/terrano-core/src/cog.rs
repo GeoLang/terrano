@@ -5,7 +5,7 @@
 //! a [`RangeRead`] source fetches only the tiles a window touches, so a
 //! `Range`-request http transport streams remote files without downloading
 //! them. The read side covers real-world cogs and the striped GeoTIFFs
-//! `gdal_translate` writes by default: uncompressed, lzw, deflate or zstd
+//! `gdal_translate` writes by default, classic or BigTIFF: uncompressed, lzw, deflate or zstd
 //! tiles or strips, horizontal and floating-point predictors, integer and float
 //! sample types (decoded to f64, nodata mapped to NaN). The writer covers
 //! the same sample types through [`CogParams::format`], raw or deflate, and
@@ -1062,63 +1062,130 @@ pub struct CogReader<R: RangeRead> {
     meta: GeoTiffMetadata,
 }
 
-fn tile_array<R: RangeRead>(
-    source: &R,
-    block: &[u8],
-    count: usize,
-    tag: u16,
-) -> Result<Vec<u64>, Error> {
-    let Some(entry) = block[..count * 12]
-        .chunks_exact(12)
-        .find(|entry| u16::from_le_bytes([entry[0], entry[1]]) == tag)
-    else {
-        return Ok(Vec::new());
-    };
-    // libtiff writes TileByteCounts as SHORT for deflate tiles under 6553 uncompressed bytes
-    let value_bytes: usize = match u16::from_le_bytes([entry[2], entry[3]]) {
-        3 => 2,
-        4 => 4,
-        other => {
-            return Err(Error::Format(format!(
-                "tag {tag} has tiff type {other}, expected SHORT or LONG"
-            )));
-        }
-    };
-    let array_bytes = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize * value_bytes;
-    let bytes = if array_bytes <= 4 {
-        entry[8..8 + array_bytes].to_vec()
-    } else {
-        let at = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-        source.read_range(u64::from(at), array_bytes as u64)?
-    };
-    Ok(bytes
-        .chunks_exact(value_bytes)
-        .map(|value| {
-            let mut widened = [0u8; 8];
-            widened[..value_bytes].copy_from_slice(value);
-            u64::from_le_bytes(widened)
-        })
-        .collect())
+fn little_endian(bytes: &[u8]) -> u64 {
+    let mut widened = [0u8; 8];
+    widened[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(widened)
 }
 
-fn parse_mask_ifd<R: RangeRead>(
-    source: &R,
-    block: &[u8],
-    count: usize,
-) -> Result<TransparencyMask, Error> {
-    let tag_value = |tag: u16, default: u32| -> u32 {
-        block[..count * 12]
-            .chunks_exact(12)
-            .find(|entry| u16::from_le_bytes([entry[0], entry[1]]) == tag)
-            .map_or(default, |entry| {
-                u32::from_le_bytes(entry[8..12].try_into().unwrap())
+struct IfdEntry {
+    tag: u16,
+    kind: u16,
+    count: u64,
+    // tiff keeps a value that fits in the entry's last 4 bytes, 8 in bigtiff, there in place of an offset
+    field: [u8; 8],
+}
+
+impl IfdEntry {
+    fn integer_width(&self) -> Result<usize, Error> {
+        // libtiff writes TileByteCounts as SHORT for deflate tiles under 6553 uncompressed bytes
+        match self.kind {
+            3 => Ok(2),
+            4 => Ok(4),
+            16 => Ok(8),
+            other => Err(Error::Format(format!(
+                "tag {} has tiff type {other}, expected SHORT, LONG or LONG8",
+                self.tag
+            ))),
+        }
+    }
+}
+
+struct Ifd {
+    entries: Vec<IfdEntry>,
+    bigtiff: bool,
+}
+
+impl Ifd {
+    fn read<R: RangeRead>(source: &R, at: u64, bigtiff: bool) -> Result<(Self, u64), Error> {
+        // bigtiff counts entries in 8 bytes, takes 20 per entry and 8 for the next ifd offset
+        let (count_bytes, entry_bytes, next_bytes) = if bigtiff {
+            (8u64, 20u64, 8u64)
+        } else {
+            (2, 12, 4)
+        };
+        let count = little_endian(&source.read_range(at, count_bytes)?);
+        let block = source.read_range(at + count_bytes, count * entry_bytes + next_bytes)?;
+        let (listed, next) = block.split_at((count * entry_bytes) as usize);
+        let entries = listed
+            .chunks_exact(entry_bytes as usize)
+            .map(|entry| {
+                let (count, value) = if bigtiff {
+                    (&entry[4..12], &entry[12..20])
+                } else {
+                    (&entry[4..8], &entry[8..12])
+                };
+                let mut field = [0u8; 8];
+                field[..value.len()].copy_from_slice(value);
+                IfdEntry {
+                    tag: u16::from_le_bytes([entry[0], entry[1]]),
+                    kind: u16::from_le_bytes([entry[2], entry[3]]),
+                    count: little_endian(count),
+                    field,
+                }
             })
-    };
-    let samples = tag_value(277, 1);
-    let bits = tag_value(258, 1);
-    let compression = tag_value(259, 1);
-    let predictor = tag_value(317, 1);
-    let fill_order = tag_value(266, 1);
+            .collect();
+        Ok((Ifd { entries, bigtiff }, little_endian(next)))
+    }
+
+    fn entry(&self, tag: u16) -> Option<&IfdEntry> {
+        self.entries.iter().find(|entry| entry.tag == tag)
+    }
+
+    fn bytes<R: RangeRead>(&self, source: &R, entry: &IfdEntry) -> Result<Vec<u8>, Error> {
+        // tiff type codes: BYTE 1, ASCII 2, SHORT 3, LONG 4, RATIONAL 5, DOUBLE 12, LONG8 16
+        let width: u64 = match entry.kind {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16 | 17 | 18 => 8,
+            other => {
+                return Err(Error::Format(format!(
+                    "tag {} has unknown tiff type {other}",
+                    entry.tag
+                )));
+            }
+        };
+        let length = width * entry.count;
+        let field_bytes = if self.bigtiff { 8 } else { 4 };
+        if length <= field_bytes {
+            return Ok(entry.field[..length as usize].to_vec());
+        }
+        source.read_range(u64::from_le_bytes(entry.field), length)
+    }
+
+    fn integers<R: RangeRead>(&self, source: &R, tag: u16) -> Result<Vec<u64>, Error> {
+        let Some(entry) = self.entry(tag) else {
+            return Ok(Vec::new());
+        };
+        let width = entry.integer_width()?;
+        Ok(self
+            .bytes(source, entry)?
+            .chunks_exact(width)
+            .map(little_endian)
+            .collect())
+    }
+
+    fn integer(&self, tag: u16, default: u64) -> Result<u64, Error> {
+        let Some(entry) = self.entry(tag) else {
+            return Ok(default);
+        };
+        if entry.count != 1 {
+            return Err(Error::Format(format!(
+                "tag {tag} holds {} values, and CogReader reads one",
+                entry.count
+            )));
+        }
+        Ok(little_endian(&entry.field[..entry.integer_width()?]))
+    }
+}
+
+fn parse_mask_ifd<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<TransparencyMask, Error> {
+    let samples = ifd.integer(277, 1)?;
+    let bits = ifd.integer(258, 1)?;
+    let compression = ifd.integer(259, 1)?;
+    let predictor = ifd.integer(317, 1)?;
+    let fill_order = ifd.integer(266, 1)?;
     // gdal CreateMaskBand only writes one sample with no predictor and the default fill order
     let supported = samples == 1
         && matches!(bits, 1 | 8)
@@ -1134,14 +1201,14 @@ fn parse_mask_ifd<R: RangeRead>(
         )));
     }
     Ok(TransparencyMask {
-        width: tag_value(256, 0) as usize,
-        height: tag_value(257, 0) as usize,
-        tile_width: tag_value(322, 0) as usize,
-        tile_height: tag_value(323, 0) as usize,
-        tile_offsets: tile_array(source, block, count, 324)?,
-        tile_byte_counts: tile_array(source, block, count, 325)?,
+        width: ifd.integer(256, 0)? as usize,
+        height: ifd.integer(257, 0)? as usize,
+        tile_width: ifd.integer(322, 0)? as usize,
+        tile_height: ifd.integer(323, 0)? as usize,
+        tile_offsets: ifd.integers(source, 324)?,
+        tile_byte_counts: ifd.integers(source, 325)?,
         compression: compression as u16,
-        bits,
+        bits: bits as u32,
     })
 }
 
@@ -1254,32 +1321,33 @@ fn pixel_interleaved<T: Copy>(mut planes: Vec<Vec<T>>) -> Vec<T> {
 impl<R: RangeRead> CogReader<R> {
     pub fn open(source: R) -> Result<Self, Error> {
         let header = source.read_range(0, 8)?;
-        if &header[0..2] != b"II" || u16::from_le_bytes([header[2], header[3]]) != 42 {
+        if &header[0..2] != b"II" {
             return Err(Error::Format("not a little-endian tiff".into()));
         }
-        let mut next = u64::from(u32::from_le_bytes([
-            header[4], header[5], header[6], header[7],
-        ]));
+        let (bigtiff, mut next) = match u16::from_le_bytes([header[2], header[3]]) {
+            42 => (false, little_endian(&header[4..8])),
+            // bigtiff follows version 43 with offset size 8, a zero pad and an 8 byte first ifd offset
+            43 if header[4..8] == [8, 0, 0, 0] => (true, little_endian(&source.read_range(8, 8)?)),
+            version => {
+                return Err(Error::Format(format!(
+                    "tiff version {version} with offset size {}, and CogReader reads classic \
+                     tiff (42) and BigTIFF (43) with 8 byte offsets",
+                    u16::from_le_bytes([header[4], header[5]])
+                )));
+            }
+        };
         let mut levels = Vec::new();
         let mut masks = Vec::new();
         let mut meta: Option<GeoTiffMetadata> = None;
         while next != 0 {
-            let count =
-                u16::from_le_bytes(source.read_range(next, 2)?.try_into().unwrap()) as usize;
-            let block = source.read_range(next + 2, count as u64 * 12 + 4)?;
-            next = u64::from(u32::from_le_bytes(
-                block[count * 12..count * 12 + 4].try_into().unwrap(),
-            ));
+            let (ifd, following) = Ifd::read(&source, next, bigtiff)?;
+            next = following;
             // tiff NewSubfileType bit 2 marks transparency masks
-            let is_mask = block[..count * 12].chunks_exact(12).any(|entry| {
-                u16::from_le_bytes([entry[0], entry[1]]) == 254
-                    && u32::from_le_bytes(entry[8..12].try_into().unwrap()) & 4 != 0
-            });
-            if is_mask {
-                masks.push(parse_mask_ifd(&source, &block, count)?);
+            if ifd.integer(254, 0)? & 4 != 0 {
+                masks.push(parse_mask_ifd(&source, &ifd)?);
                 continue;
             }
-            let (level, level_meta) = parse_ifd(&source, &block, count, levels.first())?;
+            let (level, level_meta) = parse_ifd(&source, &ifd, levels.first())?;
             levels.push(level);
             meta = meta.or(level_meta);
         }
@@ -1694,56 +1762,15 @@ fn copy_tile<T: Copy>(
     }
 }
 
-/// a SHORT-valued ifd entry that may hold one value per sample: up to two
-/// sit in the entry itself, more live at an offset
-#[derive(Default)]
-struct ShortList {
-    count: u32,
-    inline: [u8; 4],
-}
-
-impl ShortList {
-    fn at(block: &[u8], entry: usize, count: u32) -> Self {
-        let mut inline = [0u8; 4];
-        inline.copy_from_slice(&block[entry + 8..entry + 12]);
-        Self { count, inline }
-    }
-
-    fn resolve<R: RangeRead>(&self, source: &R) -> Result<Vec<u16>, Error> {
-        if self.count == 0 {
-            return Ok(Vec::new());
-        }
-        let bytes = if self.count <= 2 {
-            self.inline.to_vec()
-        } else {
-            let at = u32::from_le_bytes(self.inline);
-            source.read_range(u64::from(at), u64::from(self.count) * 2)?
-        };
-        Ok(bytes
-            .chunks_exact(2)
-            .take(self.count as usize)
-            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-            .collect())
-    }
-}
-
-fn read_color_map<R: RangeRead>(
-    source: &R,
-    at: u32,
-    count: u32,
-    bits: u32,
-) -> Result<Vec<[u16; 3]>, Error> {
+fn color_map_entries(values: &[u64], bits: u32) -> Result<Vec<[u16; 3]>, Error> {
     // tiff 6.0 ColorMap holds 3 * 2^BitsPerSample shorts
-    if bits > 16 || u64::from(count) != 3u64 << bits {
+    if bits > 16 || values.len() as u64 != 3u64 << bits {
         return Err(Error::Format(format!(
-            "ColorMap has {count} values, and a {bits} bit palette needs three per sample value"
+            "ColorMap has {} values, and a {bits} bit palette needs three per sample value",
+            values.len()
         )));
     }
-    let bytes = source.read_range(u64::from(at), u64::from(count) * 2)?;
-    let shorts: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
+    let shorts: Vec<u16> = values.iter().map(|&value| value as u16).collect();
     let entries = shorts.len() / 3;
     // tiff ColorMap lists every red, then every green, then every blue
     Ok((0..entries)
@@ -1759,72 +1786,31 @@ fn read_color_map<R: RangeRead>(
 
 fn parse_ifd<R: RangeRead>(
     source: &R,
-    block: &[u8],
-    count: usize,
+    ifd: &Ifd,
     full_resolution: Option<&CogLevel>,
 ) -> Result<(CogLevel, Option<GeoTiffMetadata>), Error> {
-    let entry_u16 = |off: usize| u16::from_le_bytes(block[off..off + 2].try_into().unwrap());
-    let entry_u32 = |off: usize| u32::from_le_bytes(block[off..off + 4].try_into().unwrap());
-
-    let (mut width, mut height, mut tile_w, mut tile_h) = (0usize, 0usize, 0usize, 0usize);
-    let (mut compression, mut bits, mut format, mut samples) = (1u32, 64u32, 3u32, 1u32);
-    let (mut predictor, mut planar) = (1u32, 1u32);
+    let width = ifd.integer(256, 0)? as usize;
+    let height = ifd.integer(257, 0)? as usize;
+    let compression = ifd.integer(259, 1)?;
+    let samples = ifd.integer(277, 1)?;
     // tiff RowsPerStrip defaults to 2^32 - 1, one strip for the whole image
-    let mut rows_per_strip = u32::MAX;
-    let mut bits_entry = ShortList::default();
-    let mut format_entry = ShortList::default();
-    let (mut scale_at, mut tiepoint_at) = (0u32, 0u32);
-    let (mut geokeys_at, mut geokeys_count) = (0u32, 0u32);
-    let (mut nodata_at, mut nodata_count) = (0u32, 0u32);
-    let mut nodata_inline = [0u8; 4];
-    let (mut color_map_at, mut color_map_count) = (0u32, 0u32);
+    let rows_per_strip = ifd.integer(278, u64::from(u32::MAX))?;
+    let planar = ifd.integer(284, 1)?;
+    let predictor = ifd.integer(317, 1)?;
+    let mut tile_w = ifd.integer(322, 0)? as usize;
+    let mut tile_h = ifd.integer(323, 0)? as usize;
 
-    for i in 0..count {
-        let e = i * 12;
-        let tag = entry_u16(e);
-        let entry_count = entry_u32(e + 4);
-        let value = entry_u32(e + 8);
-        match tag {
-            256 => width = value as usize,
-            257 => height = value as usize,
-            258 => bits_entry = ShortList::at(block, e, entry_count),
-            259 => compression = value & 0xffff,
-            277 => samples = value & 0xffff,
-            278 => rows_per_strip = value,
-            284 => planar = value & 0xffff,
-            317 => predictor = value & 0xffff,
-            320 => {
-                color_map_at = value;
-                color_map_count = entry_count;
-            }
-            322 => tile_w = value as usize,
-            323 => tile_h = value as usize,
-            339 => format_entry = ShortList::at(block, e, entry_count),
-            33550 => scale_at = value,
-            33922 => tiepoint_at = value,
-            34735 => {
-                geokeys_at = value;
-                geokeys_count = entry_count;
-            }
-            // GDAL_NODATA, an ascii number
-            42113 => {
-                nodata_at = value;
-                nodata_count = entry_count;
-                nodata_inline.copy_from_slice(&block[e + 8..e + 12]);
-            }
-            _ => {}
-        }
-    }
-
-    let bits_list = bits_entry.resolve(source)?;
-    let format_list = format_entry.resolve(source)?;
+    let bits_list = ifd.integers(source, 258)?;
+    let format_list = ifd.integers(source, 339)?;
+    let mut bits = 64u32;
+    let mut format = 3u32;
     if let Some(&first) = bits_list.first() {
         if bits_list.iter().any(|&b| b != first) {
             return Err(Error::Format(
                 "BitsPerSample differs across samples, every band must share one bit depth".into(),
             ));
         }
-        bits = u32::from(first);
+        bits = first as u32;
     }
     if let Some(&first) = format_list.first() {
         if format_list.iter().any(|&f| f != first) {
@@ -1833,7 +1819,7 @@ fn parse_ifd<R: RangeRead>(
                     .into(),
             ));
         }
-        format = u32::from(first);
+        format = first as u32;
     }
 
     if width == 0 || height == 0 {
@@ -1885,12 +1871,9 @@ fn parse_ifd<R: RangeRead>(
         )));
     }
 
-    let nodata = if nodata_count > 0 {
-        let bytes = if nodata_count <= 4 {
-            nodata_inline[..nodata_count as usize].to_vec()
-        } else {
-            source.read_range(u64::from(nodata_at), u64::from(nodata_count))?
-        };
+    // GDAL_NODATA, an ascii number
+    let nodata = if let Some(entry) = ifd.entry(42113) {
+        let bytes = ifd.bytes(source, entry)?;
         let text: String = bytes
             .iter()
             .take_while(|&&b| b != 0)
@@ -1901,16 +1884,17 @@ fn parse_ifd<R: RangeRead>(
         None
     };
 
-    let palette = if color_map_count == 0 {
+    let color_map = ifd.integers(source, 320)?;
+    let palette = if color_map.is_empty() {
         None
     } else {
-        Some(read_color_map(source, color_map_at, color_map_count, bits)?)
+        Some(color_map_entries(&color_map, bits)?)
     };
 
     // tiff StripOffsets and StripByteCounts, or TileOffsets and TileByteCounts
     let (offsets_tag, byte_counts_tag) = if striped { (273, 279) } else { (324, 325) };
-    let tile_offsets = tile_array(source, block, count, offsets_tag)?;
-    let tile_byte_counts = tile_array(source, block, count, byte_counts_tag)?;
+    let tile_offsets = ifd.integers(source, offsets_tag)?;
+    let tile_byte_counts = ifd.integers(source, byte_counts_tag)?;
     let band_interleaved = planar == 2 && samples > 1;
     // tiff PlanarConfiguration 2 lists every block of the first band, then every block of the next
     let planes = if band_interleaved {
@@ -1928,31 +1912,34 @@ fn parse_ifd<R: RangeRead>(
         )));
     }
 
-    let (pixel_width, pixel_height, meta) = match full_resolution {
-        None => {
-            if scale_at == 0 || tiepoint_at == 0 {
-                return Err(Error::Format(
-                    "full resolution ifd has no ModelPixelScale and ModelTiepoint tags".into(),
-                ));
-            }
-            let scale = source.read_range(u64::from(scale_at), 24)?;
-            let tiepoint = source.read_range(u64::from(tiepoint_at), 48)?;
-            let geo_keys = if geokeys_count == 0 {
-                Vec::new()
-            } else {
-                source.read_range(u64::from(geokeys_at), u64::from(geokeys_count) * 2)?
+    let scale = ifd.entry(33550);
+    let tiepoint = ifd.entry(33922);
+    let (pixel_width, pixel_height, meta) = match (full_resolution, scale, tiepoint) {
+        (None, Some(scale), Some(tiepoint)) => {
+            let geo_keys = match ifd.entry(34735) {
+                Some(entry) => ifd.bytes(source, entry)?,
+                None => Vec::new(),
             };
-            let meta = geo_metadata(&scale, &tiepoint, &geo_keys);
+            let meta = geo_metadata(
+                &ifd.bytes(source, scale)?,
+                &ifd.bytes(source, tiepoint)?,
+                &geo_keys,
+            );
             (meta.pixel_width, meta.pixel_height, Some(meta))
         }
-        Some(_) if scale_at != 0 => {
-            let scale = source.read_range(u64::from(scale_at), 24)?;
+        (None, _, _) => {
+            return Err(Error::Format(
+                "full resolution ifd has no ModelPixelScale and ModelTiepoint tags".into(),
+            ));
+        }
+        (Some(_), Some(scale), _) => {
+            let scale = ifd.bytes(source, scale)?;
             let scale_along =
                 |off: usize| f64::from_le_bytes(scale[off..off + 8].try_into().unwrap());
             (scale_along(0), scale_along(8), None)
         }
         // gdal writes no ModelPixelScale on overview ifds
-        Some(full) => (
+        (Some(full), None, _) => (
             full.pixel_width * full.width as f64 / width as f64,
             full.pixel_height * full.height as f64 / height as f64,
             None,
@@ -2850,6 +2837,104 @@ mod tests {
                 want.as_slice(),
                 "band {band}"
             );
+        }
+    }
+
+    fn build_bigtiff_u16(width: u32, height: u32, tile_side: u32, tiles: &[Vec<u8>]) -> Vec<u8> {
+        let tile_count = tiles.len() as u64;
+        let entry_count = 15u64;
+        let aux = 16 + 8 + entry_count * 20 + 8;
+        let (scale_at, tiepoint_at, geokeys_at) = (aux, aux + 24, aux + 72);
+        let (offsets_at, counts_at) = (aux + 88, aux + 88 + tile_count * 8);
+        let mut tile_at = counts_at + tile_count * 8;
+        let mut offsets = Vec::new();
+        for tile in tiles {
+            offsets.push(tile_at);
+            tile_at += tile.len() as u64;
+        }
+        let mut nodata = [0u8; 8];
+        nodata[..5].copy_from_slice(b"9999\0");
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        push_u16(&mut buf, 43);
+        push_u16(&mut buf, 8);
+        push_u16(&mut buf, 0);
+        buf.extend_from_slice(&16u64.to_le_bytes());
+        buf.extend_from_slice(&entry_count.to_le_bytes());
+        let mut entry = |tag: u16, kind: u16, count: u64, value: [u8; 8]| {
+            push_u16(&mut buf, tag);
+            push_u16(&mut buf, kind);
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&value);
+        };
+        let short = |value: u32| u64::from(value).to_le_bytes();
+        entry(256, 3, 1, short(width));
+        entry(257, 3, 1, short(height));
+        entry(258, 3, 1, short(16));
+        entry(259, 3, 1, short(1));
+        entry(262, 3, 1, short(1));
+        entry(277, 3, 1, short(1));
+        entry(322, 3, 1, short(tile_side));
+        entry(323, 3, 1, short(tile_side));
+        entry(324, 16, tile_count, offsets_at.to_le_bytes());
+        entry(325, 16, tile_count, counts_at.to_le_bytes());
+        entry(339, 3, 1, short(1));
+        entry(33550, 12, 3, scale_at.to_le_bytes());
+        entry(33922, 12, 6, tiepoint_at.to_le_bytes());
+        entry(34735, 3, 8, geokeys_at.to_le_bytes());
+        entry(42113, 2, 5, nodata);
+        buf.extend_from_slice(&0u64.to_le_bytes());
+
+        for v in [1.0f64, 1.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 0.0, 5.0, 55.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1, 0, 1, 2048, 0, 1, 4326] {
+            push_u16(&mut buf, v);
+        }
+        for value in &offsets {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        for tile in tiles {
+            buf.extend_from_slice(&(tile.len() as u64).to_le_bytes());
+        }
+        for tile in tiles {
+            buf.extend_from_slice(tile);
+        }
+        buf
+    }
+
+    #[test]
+    fn a_bigtiff_reads_its_long8_tile_offsets_inline_nodata_and_crs() {
+        let (width, height, side) = (16usize, 8usize, 8usize);
+        let values: Vec<u16> = (0..width * height)
+            .map(|i| if i % 9 == 4 { 9999 } else { i as u16 * 3 })
+            .collect();
+        let tiles: Vec<Vec<u8>> = (0..2)
+            .map(|tile_column| {
+                (0..side)
+                    .flat_map(|row| {
+                        let start = row * width + tile_column * side;
+                        values[start..start + side].to_vec()
+                    })
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect()
+            })
+            .collect();
+        let tiff = build_bigtiff_u16(width as u32, height as u32, side as u32, &tiles);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        assert_eq!(reader.meta().epsg, 4326);
+        assert_eq!(reader.levels()[0].nodata(), Some(9999.0));
+        let got = reader.read_window(0, 0, 0, width, height).unwrap();
+        for (index, (&read, &stored)) in got.data().iter().zip(&values).enumerate() {
+            if stored == 9999 {
+                assert!(read.is_nan(), "pixel {index} holds nodata and reads {read}");
+            } else {
+                assert_eq!(read, f64::from(stored), "pixel {index}");
+            }
         }
     }
 
