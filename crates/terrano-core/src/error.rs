@@ -17,3 +17,13 @@ pub enum Error {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
+
+impl From<geotiff_reader::Error> for Error {
+    fn from(error: geotiff_reader::Error) -> Self {
+        match error {
+            geotiff_reader::Error::Format(message) => Error::Format(message),
+            geotiff_reader::Error::InvalidInput(message) => Error::InvalidInput(message),
+            geotiff_reader::Error::Io(error) => Error::Io(error),
+        }
+    }
+}

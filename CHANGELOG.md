@@ -60,6 +60,15 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-11-28: TIFF and GeoTIFF reading lives in the MPL-2.0 crate
+  [geotiff-reader](https://github.com/GeoLang/geotiff-reader), which
+  terrano-core depends on. `CogReader`, `RangeRead`, `read_geotiff` and
+  `read_geotiff_bands` keep their signatures and convert its output to
+  terrano rasters. `CogLevel`, `GeoKey`, `GeoKeyDirectory`, `GeoKeyValue`,
+  `GeoTiffMetadata` and `SampleFormat` are geotiff-reader's types, re-exported.
+  terrano-core's `turbojpeg` feature turns on geotiff-reader's.
+  `GeoTiffDirectories`, which reads every IFD of a GeoTIFF such as PROJ's datum
+  shift grids, is in geotiff-reader only. The writers stay in terrano-core.
 - 2026-11-27: `GeoTiffMetadata::epsg` and `CogParams::epsg` are replaced by
   `geo_keys: GeoKeyDirectory`, every key of the GeoKeyDirectory with its
   GeoDoubleParams and GeoAsciiParams values as `GeoKey { id, value }`, where
@@ -106,6 +115,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-11-28: `CogReader` refuses an IFD chain that loops back, where it
+  used to loop forever, and refuses more than 1048576 IFDs, IFDs of more than
+  4096 entries, images over 2147483647 pixels a side and block counts or sizes
+  that overflow. It stops inflating a deflate tile one byte past the tile's
+  size, and a `&[u8]` source refuses an offset past its end on wasm32 instead
+  of truncating it.
 - 2026-11-27: `CogReader` undoes the floating-point predictor on
   pixel-interleaved multi-band files as libtiff does, adding each byte to the
   byte one pixel back. Every pixel of such a file used to read wrong.

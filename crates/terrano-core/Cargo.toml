@@ -10,15 +10,10 @@ rust-version.workspace = true
 [dependencies]
 thiserror = "2"
 flate2 = "1"
-weezl = "0.1"
-ruzstd = "0.9"
-zune-jpeg = "0.5"
-image-webp = "0.2"
-turbojpeg = { version = "1.5", optional = true, default-features = false, features = ["cmake"] }
+geotiff-reader = { git = "https://github.com/GeoLang/geotiff-reader", rev = "743a653d37aa04699984b32018cdecb4d695da4e" }
 
 [features]
-turbojpeg = ["dep:turbojpeg"]
+turbojpeg = ["geotiff-reader/turbojpeg"]
 
 [dev-dependencies]
 criterion.workspace = true
-jpeg-encoder = "0.7"
