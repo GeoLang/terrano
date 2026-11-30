@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-11-30: geotiff-reader moves from 743a653 to 34b82a5, the rev projicio pins, so
+  terrano's re-exported `GeoKeyDirectory` is the type projicio's `Crs::from_geokeys` and
+  `to_geokeys` take. `Error::Unsupported` carries geotiff-reader's error of that name, raised
+  for codecs outside its list and GDAL_METADATA it cannot parse, where these were
+  `Error::Format`.
 - 2026-11-27: `CogReader` reads JPEG tiles and strips (TIFF compression 7,
   GDAL's `COMPRESS=JPEG`) of 8 bit greyscale, RGB or YCbCr samples, joining
   the shared JPEGTables to each block and returning YCbCr as RGB the way GDAL

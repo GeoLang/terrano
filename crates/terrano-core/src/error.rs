@@ -11,6 +11,9 @@ pub enum Error {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
     #[error("rasters have incompatible dimensions")]
     IncompatibleRasters,
 
@@ -23,6 +26,7 @@ impl From<geotiff_reader::Error> for Error {
         match error {
             geotiff_reader::Error::Format(message) => Error::Format(message),
             geotiff_reader::Error::InvalidInput(message) => Error::InvalidInput(message),
+            geotiff_reader::Error::Unsupported(message) => Error::Unsupported(message),
             geotiff_reader::Error::Io(error) => Error::Io(error),
         }
     }
