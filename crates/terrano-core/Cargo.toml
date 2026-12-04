@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 thiserror = "2"
 flate2 = "1"
-geotiff-reader = { git = "https://github.com/GeoLang/geotiff-reader", rev = "34b82a5b7ca6157de261cb46dcb6389613ab0a09" }
+geotiff-reader = { git = "https://github.com/GeoLang/geotiff-reader", rev = "5ae9d4455ccef25515b814a61f2d94cbd900f410" }
 
 [features]
 turbojpeg = ["geotiff-reader/turbojpeg"]

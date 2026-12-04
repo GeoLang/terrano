@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-04: geotiff-reader moves from 34b82a5 to 5ae9d44, the rev projicio aa80cd9 pins,
+  which reads big-endian TIFF and BigTIFF.
 - 2026-11-30: geotiff-reader moves from 743a653 to 34b82a5, the rev projicio pins, so
   terrano's re-exported `GeoKeyDirectory` is the type projicio's `Crs::from_geokeys` and
   `to_geokeys` take. `Error::Unsupported` carries geotiff-reader's error of that name, raised
