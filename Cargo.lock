@@ -696,7 +696,9 @@ dependencies = [
  "criterion",
  "flate2",
  "geolang-geotiff-reader",
+ "ruzstd",
  "thiserror 2.0.18",
+ "weezl",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@ rust-version.workspace = true
 [dependencies]
 thiserror = "2"
 flate2 = { version = "1", features = ["zlib-rs"] }
+ruzstd = "0.9"
+weezl = "0.1"
 geotiff-reader = { package = "geolang-geotiff-reader", version = "0.1.0" }
 
 [features]

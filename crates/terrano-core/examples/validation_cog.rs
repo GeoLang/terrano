@@ -4,7 +4,9 @@
 //! them unless the overviews are really present.
 
 use std::{env, fs, path::PathBuf};
-use terrano_core::{BandedRaster, CogParams, Raster, SampleFormat, write_cog, write_cog_bands};
+use terrano_core::{
+    BandedRaster, CogParams, Compression, Raster, SampleFormat, write_cog, write_cog_bands,
+};
 
 fn gradient(width: usize, height: usize, scale: f64) -> Raster {
     let data = (0..width * height)
@@ -23,7 +25,7 @@ fn main() {
 
     let single = CogParams {
         overview_levels: 3,
-        deflate: true,
+        compression: Compression::Deflate,
         nodata: Some(-9999.0),
         format: SampleFormat::F32,
         ..CogParams::default()

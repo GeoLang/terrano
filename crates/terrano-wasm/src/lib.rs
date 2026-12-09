@@ -9,8 +9,8 @@
 //! ...) per ring], exterior ring first.
 
 use terrano_core::{
-    BandedRaster, BinaryOp, CogParams, FocalStat, GeoKeyDirectory, Neighborhood, Raster,
-    RegionPolygon, SampleFormat, UnaryOp,
+    BandedRaster, BinaryOp, CogParams, Compression, FocalStat, GeoKeyDirectory, Neighborhood,
+    Predictor, Raster, RegionPolygon, SampleFormat, UnaryOp,
 };
 use wasm_bindgen::prelude::*;
 
@@ -446,7 +446,13 @@ pub fn write_cog_bands(
         origin_y,
         pixel_width,
         pixel_height,
-        deflate,
+        compression: if deflate {
+            Compression::Deflate
+        } else {
+            Compression::None
+        },
+        predictor: Predictor::None,
+        striped: false,
         nodata: Some(nodata),
         format,
         palette: None,

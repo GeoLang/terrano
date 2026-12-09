@@ -1,8 +1,8 @@
 // Comprehensive integration tests for terrano-core.
 
 use terrano_core::{
-    BandedRaster, BinaryOp, CogParams, CogReader, GeoKey, GeoKeyDirectory, GeoKeyValue,
-    GeoTiffMetadata, Raster, SampleFormat, UnaryOp, aspect, contours, fill_sinks,
+    BandedRaster, BinaryOp, CogParams, CogReader, Compression, GeoKey, GeoKeyDirectory,
+    GeoKeyValue, GeoTiffMetadata, Raster, SampleFormat, UnaryOp, aspect, contours, fill_sinks,
     flow_accumulation, flow_direction, hillshade, read_geotiff_bands, reclassify, slope,
     stream_order, write_cog, write_geotiff, write_geotiff_bands,
 };
@@ -644,7 +644,7 @@ fn test_cog_levels_report_the_nodata_and_compression_terrano_wrote() {
         tile_width: 16,
         tile_height: 16,
         overview_levels: 1,
-        deflate: true,
+        compression: Compression::Deflate,
         format: SampleFormat::U16,
         nodata: Some(65535.0),
         ..CogParams::default()

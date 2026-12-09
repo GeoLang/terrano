@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-09: the writer compresses with LZW (TIFF code 5) through weezl and ZSTD (code 50000) through ruzstd at
+  its fastest level, beside deflate, and applies the horizontal (2) or floating-point (3) predictor first.
+  `CogParams::striped` writes strips as wide as the image with `tile_height` rows each and a short last strip, the
+  layout `gdal_translate` writes by default. `CogParams::overview_levels` at 0 with tiles or strips writes a plain
+  GeoTIFF, so the COG writer also covers `gdal_translate -co COMPRESS=LZW|ZSTD|DEFLATE -co PREDICTOR=2|3
+  [-co TILED=YES]`. Strips with overviews or a width other than the image's, a predictor without compression, and
+  the floating-point predictor on integer samples are refused. weezl 0.1 and ruzstd 0.9 are the versions
+  geotiff-reader already decodes with.
 - 2026-12-09: `write_cog_encoded_tiles` writes a COG from tiles encoded elsewhere, in the
   order `cog_tile_order` gives, and `encoded_tile` deflates a tile when the params ask for
   it, so a caller can encode tiles on several threads. `write_cog_tiles` runs on the three.
@@ -73,6 +81,10 @@ All notable changes to this project will be documented in this file.
   `SampleFormat::decode` are public so a caller can build those tiles.
 
 ### Changed
+
+- 2026-12-09: `CogParams::deflate` is `CogParams::compression`, a `Compression` of `None`, `Deflate`, `Lzw` or
+  `Zstd`, and `CogParams` gains `predictor` and `striped`. `encoded_tile` takes the band count, which the
+  predictor needs.
 
 - 2026-11-28: TIFF and GeoTIFF reading lives in the MPL-2.0 crate
   [geotiff-reader](https://github.com/GeoLang/geotiff-reader), which

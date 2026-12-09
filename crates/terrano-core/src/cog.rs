@@ -5,7 +5,8 @@
 //! a [`RangeRead`] source fetches only the tiles a window touches, so a
 //! `Range`-request http transport streams remote files without downloading
 //! them. geotiff-reader decodes the file. The writer covers
-//! every sample type through [`CogParams::format`], raw or deflate, and
+//! every sample type through [`CogParams::format`], raw, deflate, LZW or
+//! ZSTD with the horizontal or floating-point predictor, and
 //! its output passes GDAL's `validate_cloud_optimized_geotiff.py`, which CI
 //! runs on every push via the `validation_cog` example.
 //!
@@ -24,7 +25,44 @@ use crate::raster::Raster;
 use geotiff_reader::{
     CogLevel, GeoKeyDirectory, GeoTiffMetadata, Sample, SampleFormat, TypedSamples, check_nodata,
 };
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    Deflate,
+    Lzw,
+    Zstd,
+}
+
+impl Compression {
+    fn tag_value(self) -> u32 {
+        // 50000 is the zstd code libtiff and GDAL write
+        match self {
+            Compression::None => 1,
+            Compression::Lzw => 5,
+            Compression::Deflate => 8,
+            Compression::Zstd => 50000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Predictor {
+    None,
+    Horizontal,
+    FloatingPoint,
+}
+
+impl Predictor {
+    fn tag_value(self) -> u32 {
+        match self {
+            Predictor::None => 1,
+            Predictor::Horizontal => 2,
+            Predictor::FloatingPoint => 3,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CogParams {
@@ -44,8 +82,9 @@ pub struct CogParams {
     pub pixel_width: f64,
     /// Pixel height in map units.
     pub pixel_height: f64,
-    /// Compress tiles with zlib deflate.
-    pub deflate: bool,
+    pub compression: Compression,
+    pub predictor: Predictor,
+    pub striped: bool,
     /// Value declared as GDAL_NODATA and substituted for NaN samples.
     ///
     /// On a float format, `None` writes no nodata tag and leaves NaN in the
@@ -79,7 +118,9 @@ impl Default for CogParams {
             origin_y: 0.0,
             pixel_width: 1.0,
             pixel_height: 1.0,
-            deflate: false,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            striped: false,
             nodata: Some(f64::NAN),
             format: SampleFormat::F64,
             palette: None,
@@ -213,38 +254,21 @@ fn write_bands<W: Write>(
 
     check_nodata(params.format, params.nodata)?;
     check_palette(params, samples)?;
+    check_blocks(width, params)?;
     let geo_tags = geo_key_tags(&declaring_pixel_is_area(&params.geo_keys))?;
     let sizes: Vec<(usize, usize)> = std::iter::once((width, height))
         .chain(overviews.iter().map(|ov| (ov.width, ov.height)))
         .collect();
     let mut all_tile_data: Vec<Vec<Vec<u8>>> = Vec::new();
     let planes: Vec<&[f64]> = bands.iter().map(|b| b.data()).collect();
-    all_tile_data.push(bands_to_tiles(
-        &planes,
-        width,
-        height,
-        params.tile_width as usize,
-        params.tile_height as usize,
-        params.format,
-        params.nodata,
-    )?);
+    all_tile_data.push(bands_to_tiles(&planes, width, height, params)?);
     for (i, ov) in overviews.iter().enumerate() {
         let planes: Vec<&[f64]> = per_band.iter().map(|b| b[i].data.as_slice()).collect();
-        all_tile_data.push(bands_to_tiles(
-            &planes,
-            ov.width,
-            ov.height,
-            params.tile_width as usize,
-            params.tile_height as usize,
-            params.format,
-            params.nodata,
-        )?);
+        all_tile_data.push(bands_to_tiles(&planes, ov.width, ov.height, params)?);
     }
-    if params.deflate {
-        for tiles in &mut all_tile_data {
-            for tile in tiles.iter_mut() {
-                *tile = deflated(tile)?;
-            }
+    for tiles in &mut all_tile_data {
+        for tile in tiles.iter_mut() {
+            *tile = encoded_tile(std::mem::take(tile), samples, params)?;
         }
     }
 
@@ -295,11 +319,82 @@ pub fn cog_tile_order(width: usize, height: usize, params: &CogParams) -> Vec<Co
         .collect()
 }
 
-pub fn encoded_tile(raw: Vec<u8>, params: &CogParams) -> Result<Vec<u8>, Error> {
-    if params.deflate {
-        return Ok(deflated(&raw)?);
+pub fn encoded_tile(raw: Vec<u8>, samples: usize, params: &CogParams) -> Result<Vec<u8>, Error> {
+    let sample_bytes = params.format.bytes() as usize;
+    let row_bytes = params.tile_width as usize * samples * sample_bytes;
+    let predicted = match params.predictor {
+        Predictor::None => raw,
+        Predictor::Horizontal => differenced_horizontally(raw, row_bytes, samples, sample_bytes),
+        Predictor::FloatingPoint => {
+            differenced_floating_point(&raw, row_bytes, samples, sample_bytes)
+        }
+    };
+    Ok(match params.compression {
+        Compression::None => predicted,
+        Compression::Deflate => {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&predicted)?;
+            encoder.finish()?
+        }
+        Compression::Lzw => weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+            .encode(&predicted)
+            .expect("weezl fails only on a byte above its 8 bit symbol size"),
+        Compression::Zstd => ruzstd::encoding::compress_to_vec(
+            predicted.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ),
+    })
+}
+
+fn differenced_horizontally(
+    mut raw: Vec<u8>,
+    row_bytes: usize,
+    samples: usize,
+    sample_bytes: usize,
+) -> Vec<u8> {
+    let stride = samples * sample_bytes;
+    let sample_at = |row: &[u8], at: usize| {
+        let mut bytes = [0u8; 8];
+        bytes[..sample_bytes].copy_from_slice(&row[at..at + sample_bytes]);
+        u64::from_le_bytes(bytes)
+    };
+    for row in raw.chunks_exact_mut(row_bytes) {
+        for at in (stride..row_bytes).step_by(sample_bytes).rev() {
+            let difference = sample_at(row, at).wrapping_sub(sample_at(row, at - stride));
+            row[at..at + sample_bytes].copy_from_slice(&difference.to_le_bytes()[..sample_bytes]);
+        }
     }
-    Ok(raw)
+    raw
+}
+
+fn differenced_floating_point(
+    raw: &[u8],
+    row_bytes: usize,
+    samples: usize,
+    sample_bytes: usize,
+) -> Vec<u8> {
+    let mut predicted: Vec<u8> = Vec::with_capacity(raw.len());
+    for row in raw.chunks_exact(row_bytes) {
+        let start = predicted.len();
+        // tiff predictor 3 splits a row into byte planes, the most significant byte first
+        for byte in (0..sample_bytes).rev() {
+            predicted.extend(row.iter().skip(byte).step_by(sample_bytes));
+        }
+        let planes = &mut predicted[start..];
+        for at in (samples..row_bytes).rev() {
+            planes[at] = planes[at].wrapping_sub(planes[at - samples]);
+        }
+    }
+    predicted
+}
+
+fn block_rows(params: &CogParams, height: usize, block_row: usize) -> usize {
+    let tile_height = params.tile_height as usize;
+    if params.striped {
+        return tile_height.min(height - block_row * tile_height);
+    }
+    tile_height
 }
 
 pub fn write_cog_tiles<W: Write + Seek>(
@@ -310,14 +405,14 @@ pub fn write_cog_tiles<W: Write + Seek>(
     mut tile_samples: impl FnMut(usize, usize, usize) -> Result<Vec<u8>, Error>,
     writer: &mut W,
 ) -> Result<(), Error> {
-    let tile_bytes = params.tile_width as usize
-        * params.tile_height as usize
-        * samples
-        * params.format.bytes() as usize;
+    let sizes = level_sizes(width, height, params);
     let tiles = cog_tile_order(width, height, params)
         .into_iter()
         .map(|tile| {
             let raw = tile_samples(tile.level, tile.col, tile.row)?;
+            let rows = block_rows(params, sizes[tile.level].1, tile.row);
+            let tile_bytes =
+                params.tile_width as usize * rows * samples * params.format.bytes() as usize;
             if raw.len() != tile_bytes {
                 return Err(Error::InvalidInput(format!(
                     "tile {},{} of level {} has {} bytes, expected {tile_bytes}",
@@ -327,7 +422,7 @@ pub fn write_cog_tiles<W: Write + Seek>(
                     raw.len()
                 )));
             }
-            encoded_tile(raw, params)
+            encoded_tile(raw, samples, params)
         });
     write_cog_encoded_tiles(width, height, samples, params, tiles, writer)
 }
@@ -347,6 +442,7 @@ pub fn write_cog_encoded_tiles<W: Write + Seek>(
     }
     check_nodata(params.format, params.nodata)?;
     check_palette(params, samples)?;
+    check_blocks(width, params)?;
     let geo_tags = geo_key_tags(&declaring_pixel_is_area(&params.geo_keys))?;
     let sizes = level_sizes(width, height, params);
     let header_bytes = 8 + ifd_layouts(&sizes, samples, params, &geo_tags)
@@ -379,12 +475,6 @@ pub fn write_cog_encoded_tiles<W: Write + Seek>(
     Ok(())
 }
 
-fn deflated(tile: &[u8]) -> Result<Vec<u8>, io::Error> {
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(tile)?;
-    encoder.finish()
-}
-
 fn ifd_layouts(
     sizes: &[(usize, usize)],
     samples: usize,
@@ -399,6 +489,8 @@ fn ifd_layouts(
             samples,
             n_tiles: width.div_ceil(params.tile_width as usize)
                 * height.div_ceil(params.tile_height as usize),
+            striped: params.striped,
+            predicted: params.predictor != Predictor::None,
             overview: level > 0,
             geo_param_tags: usize::from(geo_tags.param_tag_count()),
             geo_tag_bytes: geo_tags.bytes() as usize,
@@ -508,16 +600,35 @@ fn raster_to_tiles(
     tile_w: usize,
     tile_h: usize,
 ) -> Vec<Vec<u8>> {
-    bands_to_tiles(
-        &[data],
-        width,
-        height,
-        tile_w,
-        tile_h,
-        SampleFormat::F64,
-        None,
-    )
-    .expect("a float format takes any sample")
+    let params = CogParams {
+        tile_width: tile_w as u32,
+        tile_height: tile_h as u32,
+        nodata: None,
+        ..CogParams::default()
+    };
+    bands_to_tiles(&[data], width, height, &params).expect("a float format takes any sample")
+}
+
+fn check_blocks(width: usize, params: &CogParams) -> Result<(), Error> {
+    if params.striped && (params.tile_width as usize != width || params.overview_levels > 0) {
+        return Err(Error::InvalidInput(format!(
+            "strips are as wide as the image, {width} pixels, and carry no overviews, \
+             these params ask for {} pixels and {} overview levels",
+            params.tile_width, params.overview_levels
+        )));
+    }
+    if params.predictor != Predictor::None && params.compression == Compression::None {
+        return Err(Error::InvalidInput(
+            "a predictor only applies to compressed blocks".into(),
+        ));
+    }
+    if params.predictor == Predictor::FloatingPoint && params.format.integer_range().is_some() {
+        return Err(Error::InvalidInput(format!(
+            "the floating point predictor takes f32 or f64 samples, not {}",
+            params.format.name()
+        )));
+    }
+    Ok(())
 }
 
 fn check_palette(params: &CogParams, samples: usize) -> Result<(), Error> {
@@ -591,8 +702,9 @@ pub fn typed_tile_bytes(
         .format
         .encode(absent_value(params.format, params.nodata), &mut absent);
     let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
-    let mut tile = Vec::with_capacity(tile_width * tile_height * bands.len() * absent.len());
-    for y in 0..tile_height {
+    let rows = block_rows(params, height, tile_row);
+    let mut tile = Vec::with_capacity(tile_width * rows * bands.len() * absent.len());
+    for y in 0..rows {
         let row = tile_row * tile_height + y;
         for x in 0..tile_width {
             let col = tile_col * tile_width + x;
@@ -613,11 +725,10 @@ fn bands_to_tiles(
     planes: &[&[f64]],
     width: usize,
     height: usize,
-    tile_w: usize,
-    tile_h: usize,
-    format: SampleFormat,
-    nodata: Option<f64>,
+    params: &CogParams,
 ) -> Result<Vec<Vec<u8>>, Error> {
+    let (tile_w, tile_h) = (params.tile_width as usize, params.tile_height as usize);
+    let (format, nodata) = (params.format, params.nodata);
     let integer = format.integer_range().is_some();
     let padding = absent_value(format, nodata);
     let tiles_across = width.div_ceil(tile_w);
@@ -627,8 +738,9 @@ fn bands_to_tiles(
 
     for tr in 0..tiles_down {
         for tc in 0..tiles_across {
-            let mut tile_data = Vec::with_capacity(tile_w * tile_h * planes.len() * sample_bytes);
-            for ty in 0..tile_h {
+            let rows = block_rows(params, height, tr);
+            let mut tile_data = Vec::with_capacity(tile_w * rows * planes.len() * sample_bytes);
+            for ty in 0..rows {
                 let src_y = tr * tile_h + ty;
                 for tx in 0..tile_w {
                     let src_x = tc * tile_w + tx;
@@ -663,8 +775,9 @@ fn bands_to_tiles(
     Ok(tiles)
 }
 
-/// entries every level carries: 256, 257, 258, 259, 262, 277, 322, 323,
-/// 324, 325, 339, 33550, 33922, 34735
+/// entries every tiled level carries: 256, 257, 258, 259, 262, 277, 322,
+/// 323, 324, 325, 339, 33550, 33922, 34735. strips swap the four tile tags
+/// for 273, 278 and 279
 const BASE_IFD_ENTRIES: usize = 14;
 // pixel scale (24) + tiepoint (48)
 const GEO_ARRAY_BYTES: usize = 24 + 48;
@@ -695,6 +808,8 @@ fn nodata_text(value: f64) -> String {
 struct IfdLayout {
     samples: usize,
     n_tiles: usize,
+    striped: bool,
+    predicted: bool,
     overview: bool,
     geo_param_tags: usize,
     geo_tag_bytes: usize,
@@ -719,7 +834,8 @@ impl IfdLayout {
     }
 
     fn entries(&self) -> usize {
-        BASE_IFD_ENTRIES
+        BASE_IFD_ENTRIES - usize::from(self.striped)
+            + usize::from(self.predicted)
             + usize::from(self.overview)
             + self.geo_param_tags
             + 2 * usize::from(self.samples > 1)
@@ -816,13 +932,28 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
         packed(u32::from(format.bits()))
     };
     push_entry(&mut buf, 258, 3, samples as u32, bits_value);
-    push_entry(&mut buf, 259, 3, 1, if args.params.deflate { 8 } else { 1 });
+    push_entry(&mut buf, 259, 3, 1, args.params.compression.tag_value());
     // tiff PhotometricInterpretation 3 is palette colour, 1 is min-is-black
     let photometric = if layout.color_map_shorts > 0 { 3 } else { 1 };
     push_entry(&mut buf, 262, 3, 1, photometric);
+    let (offsets_value, byte_counts_value) = if n_tiles == 1 {
+        (args.tile_offsets[0], args.tile_byte_counts[0])
+    } else {
+        (arrays_off, arrays_off + n_tiles as u32 * 4)
+    };
+    if layout.striped {
+        push_entry(&mut buf, 273, 4, n_tiles as u32, offsets_value);
+    }
     push_entry(&mut buf, 277, 3, 1, samples as u32);
+    if layout.striped {
+        push_entry(&mut buf, 278, 4, 1, args.params.tile_height);
+        push_entry(&mut buf, 279, 4, n_tiles as u32, byte_counts_value);
+    }
     if samples > 1 {
         push_entry(&mut buf, 284, 3, 1, 1);
+    }
+    if layout.predicted {
+        push_entry(&mut buf, 317, 3, 1, args.params.predictor.tag_value());
     }
     if layout.color_map_shorts > 0 {
         push_entry(
@@ -833,20 +964,11 @@ fn build_ifd(args: &IfdArgs<'_>) -> Vec<u8> {
             color_map_off,
         );
     }
-    push_entry(&mut buf, 322, 3, 1, args.params.tile_width);
-    push_entry(&mut buf, 323, 3, 1, args.params.tile_height);
-    if n_tiles == 1 {
-        push_entry(&mut buf, 324, 4, 1, args.tile_offsets[0]);
-        push_entry(&mut buf, 325, 4, 1, args.tile_byte_counts[0]);
-    } else {
-        push_entry(&mut buf, 324, 4, n_tiles as u32, arrays_off);
-        push_entry(
-            &mut buf,
-            325,
-            4,
-            n_tiles as u32,
-            arrays_off + n_tiles as u32 * 4,
-        );
+    if !layout.striped {
+        push_entry(&mut buf, 322, 3, 1, args.params.tile_width);
+        push_entry(&mut buf, 323, 3, 1, args.params.tile_height);
+        push_entry(&mut buf, 324, 4, n_tiles as u32, offsets_value);
+        push_entry(&mut buf, 325, 4, n_tiles as u32, byte_counts_value);
     }
     if samples > 1 {
         let value = if layout.extra_sample_bytes() > 0 {
@@ -1142,6 +1264,7 @@ mod tests {
     use super::*;
     use geotiff_reader::Sample;
     use std::cell::Cell;
+    use std::io;
 
     fn test_raster(width: usize, height: usize) -> Raster {
         let mut data = vec![0.0; width * height];
@@ -1246,7 +1369,7 @@ mod tests {
             origin_y: 90.0,
             pixel_width: 0.1,
             pixel_height: 0.1,
-            deflate: false,
+            compression: Compression::None,
             ..CogParams::default()
         };
 
@@ -1274,7 +1397,7 @@ mod tests {
             origin_y: 5000000.0,
             pixel_width: 10.0,
             pixel_height: 10.0,
-            deflate: false,
+            compression: Compression::None,
             ..CogParams::default()
         };
 
@@ -1297,7 +1420,7 @@ mod tests {
             tile_width: 16,
             tile_height: 16,
             overview_levels: 2,
-            deflate: true,
+            compression: Compression::Deflate,
             nodata: Some(0.0),
             format: SampleFormat::U16,
             geo_keys: crate::geotiff::user_defined_lcc_keys(),
@@ -1338,15 +1461,7 @@ mod tests {
                         overview.height,
                     )
                 };
-                let tiles = bands_to_tiles(
-                    &planes,
-                    level_width,
-                    level_height,
-                    16,
-                    16,
-                    params.format,
-                    params.nodata,
-                )?;
+                let tiles = bands_to_tiles(&planes, level_width, level_height, &params)?;
                 Ok(tiles[tile_row * level_width.div_ceil(16) + tile_col].clone())
             },
             &mut streamed,
@@ -1385,7 +1500,7 @@ mod tests {
             origin_y: 50.0,
             pixel_width: 0.5,
             pixel_height: 0.5,
-            deflate: false,
+            compression: Compression::None,
             ..CogParams::default()
         };
         let mut buf = io::Cursor::new(Vec::new());
@@ -1562,7 +1677,7 @@ mod tests {
         };
         let mut plain = io::Cursor::new(Vec::new());
         write_cog(&raster, &params, &mut plain).unwrap();
-        params.deflate = true;
+        params.compression = Compression::Deflate;
         let mut packed = io::Cursor::new(Vec::new());
         write_cog(&raster, &params, &mut packed).unwrap();
         let (plain, packed) = (plain.into_inner(), packed.into_inner());
@@ -1590,7 +1705,7 @@ mod tests {
         BandedRaster::new(bands).unwrap()
     }
 
-    fn banded_params(deflate: bool) -> CogParams {
+    fn banded_params(compression: Compression) -> CogParams {
         CogParams {
             tile_width: 16,
             tile_height: 16,
@@ -1600,14 +1715,14 @@ mod tests {
             origin_y: 50.0,
             pixel_width: 0.5,
             pixel_height: 0.5,
-            deflate,
+            compression,
             ..CogParams::default()
         }
     }
 
-    fn write_test_cog_bands(bands: &BandedRaster, deflate: bool) -> Vec<u8> {
+    fn write_test_cog_bands(bands: &BandedRaster, compression: Compression) -> Vec<u8> {
         let mut buf = io::Cursor::new(Vec::new());
-        write_cog_bands(bands, &banded_params(deflate), &mut buf).unwrap();
+        write_cog_bands(bands, &banded_params(compression), &mut buf).unwrap();
         buf.into_inner()
     }
 
@@ -1621,9 +1736,9 @@ mod tests {
     #[test]
     fn banded_roundtrips_at_base_and_overview() {
         for count in [2, 3, 4] {
-            for deflate in [false, true] {
+            for compression in [Compression::None, Compression::Deflate] {
                 let bands = test_bands(40, 30, count);
-                let bytes = write_test_cog_bands(&bands, deflate);
+                let bytes = write_test_cog_bands(&bands, compression);
                 let reader = CogReader::open(bytes.as_slice()).unwrap();
                 assert_eq!(reader.levels().len(), 2);
                 assert_eq!(reader.levels()[0].samples, count);
@@ -1634,7 +1749,7 @@ mod tests {
                     assert_close(
                         base.band(b).unwrap().data(),
                         bands.band(b).unwrap().data(),
-                        &format!("band {b} of {count}, deflate {deflate}"),
+                        &format!("band {b} of {count}, {compression:?}"),
                     );
                 }
 
@@ -1654,7 +1769,7 @@ mod tests {
     #[test]
     fn banded_window_offset_from_the_origin() {
         let bands = test_bands(40, 30, 3);
-        let bytes = write_test_cog_bands(&bands, true);
+        let bytes = write_test_cog_bands(&bands, Compression::Deflate);
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         let window = reader.read_window_bands(0, 7, 5, 20, 18).unwrap();
         for b in 0..3 {
@@ -1671,7 +1786,7 @@ mod tests {
 
     #[test]
     fn read_window_on_a_multi_band_cog_points_at_read_window_bands() {
-        let bytes = write_test_cog_bands(&test_bands(20, 20, 3), false);
+        let bytes = write_test_cog_bands(&test_bands(20, 20, 3), Compression::None);
         let reader = CogReader::open(bytes.as_slice()).unwrap();
         let err = reader.read_window(0, 0, 0, 4, 4).unwrap_err().to_string();
         assert!(err.contains("read_window_bands"), "unhelpful error: {err}");
@@ -1696,9 +1811,9 @@ mod tests {
         // one band through write_cog_bands matches write_cog
         let one = BandedRaster::new(vec![raster.clone()]).unwrap();
         let mut via_bands = io::Cursor::new(Vec::new());
-        write_cog_bands(&one, &banded_params(false), &mut via_bands).unwrap();
+        write_cog_bands(&one, &banded_params(Compression::None), &mut via_bands).unwrap();
         let mut via_plain = io::Cursor::new(Vec::new());
-        write_cog(&raster, &banded_params(false), &mut via_plain).unwrap();
+        write_cog(&raster, &banded_params(Compression::None), &mut via_plain).unwrap();
         assert_eq!(via_bands.into_inner(), via_plain.into_inner());
     }
 
@@ -1996,7 +2111,7 @@ mod tests {
             test_raster(40, 40),
         ])
         .unwrap();
-        let bytes = write_test_cog_bands(&bands, false);
+        let bytes = write_test_cog_bands(&bands, Compression::None);
         let ifd = &ifd_chain(&bytes)[0];
 
         assert_eq!(ifd.value(277), Some(3), "SamplesPerPixel");
@@ -2283,7 +2398,7 @@ mod tests {
             tile_height: 16,
             overview_levels: 1,
             geo_keys: GeoKeyDirectory::geographic(4326),
-            deflate: true,
+            compression: Compression::Deflate,
             nodata: Some(-9999.0),
             ..CogParams::default()
         };
@@ -2427,18 +2542,73 @@ mod tests {
         }
     }
 
+    fn encodings(format: SampleFormat) -> Vec<(Compression, Predictor)> {
+        let mut encodings = vec![
+            (Compression::None, Predictor::None),
+            (Compression::Deflate, Predictor::None),
+            (Compression::Deflate, Predictor::Horizontal),
+            (Compression::Lzw, Predictor::None),
+            (Compression::Lzw, Predictor::Horizontal),
+            (Compression::Zstd, Predictor::Horizontal),
+        ];
+        if format.integer_range().is_none() {
+            encodings.push((Compression::Lzw, Predictor::FloatingPoint));
+            encodings.push((Compression::Zstd, Predictor::FloatingPoint));
+        }
+        encodings
+    }
+
+    fn written_tiles(
+        width: usize,
+        height: usize,
+        params: &CogParams,
+        levels: &[Vec<TypedBand>],
+    ) -> Vec<u8> {
+        let mut file = io::Cursor::new(Vec::new());
+        write_cog_tiles(
+            width,
+            height,
+            levels[0].len(),
+            params,
+            |level, tile_col, tile_row| {
+                typed_tile_bytes(&levels[level], tile_col, tile_row, params)
+            },
+            &mut file,
+        )
+        .unwrap();
+        file.into_inner()
+    }
+
+    fn assert_reads_back(bytes: &[u8], levels: &[Vec<TypedBand>], what: &str) {
+        let reader = CogReader::open(bytes).unwrap();
+        assert_eq!(reader.levels().len(), levels.len(), "{what}");
+        for (level, bands) in levels.iter().enumerate() {
+            let read = reader
+                .read_window_typed(level, 0, 0, bands[0].width(), bands[0].height())
+                .unwrap();
+            assert_eq!(read.len(), bands.len(), "{what}");
+            for (band, (got, want)) in read.iter().zip(bands).enumerate() {
+                assert_same_samples(got, want, &format!("{what} level {level} band {band}"));
+            }
+        }
+    }
+
     #[test]
     fn every_format_round_trips_through_write_cog_tiles_and_read_window_typed() {
         let (width, height) = (37usize, 21usize);
         for format in SampleFormat::ALL {
             for declared in [false, true] {
-                for deflate in [false, true] {
-                    let what = format!("{} nodata {declared} deflate {deflate}", format.name());
+                for (compression, predictor) in encodings(format) {
+                    let what = format!(
+                        "{} nodata {declared} {compression:?} {predictor:?}",
+                        format.name()
+                    );
                     let params = CogParams {
                         tile_width: 16,
                         tile_height: 16,
                         overview_levels: 1,
-                        deflate,
+                        compression,
+                        predictor,
                         nodata: declared_nodata(format, declared),
                         format,
                         ..CogParams::default()
@@ -2458,36 +2628,109 @@ mod tests {
                                 .collect()
                         })
                         .collect();
-                    let mut file = io::Cursor::new(Vec::new());
-                    write_cog_tiles(
-                        width,
-                        height,
-                        2,
-                        &params,
-                        |level, tile_col, tile_row| {
-                            typed_tile_bytes(&levels[level], tile_col, tile_row, &params)
-                        },
-                        &mut file,
-                    )
-                    .unwrap();
-                    let bytes = file.into_inner();
+                    let bytes = written_tiles(width, height, &params, &levels);
+                    let base = &ifd_chain(&bytes)[0];
+                    assert_eq!(base.value(259), Some(compression.tag_value()), "{what}");
+                    assert_eq!(
+                        base.value(317).unwrap_or(1),
+                        predictor.tag_value(),
+                        "{what}"
+                    );
+                    assert_reads_back(&bytes, &levels, &what);
+                }
+            }
+        }
+    }
 
-                    let reader = CogReader::open(bytes.as_slice()).unwrap();
-                    for (level, bands) in levels.iter().enumerate() {
-                        let read = reader
-                            .read_window_typed(level, 0, 0, bands[0].width(), bands[0].height())
-                            .unwrap();
-                        assert_eq!(read.len(), 2, "{what}");
-                        for (band, (got, want)) in read.iter().zip(bands).enumerate() {
-                            assert_same_samples(
-                                got,
-                                want,
-                                &format!("{what} level {level} band {band}"),
-                            );
-                        }
+    #[test]
+    fn strips_round_trip_with_a_short_last_strip() {
+        let (width, height) = (37usize, 21usize);
+        for format in SampleFormat::ALL {
+            for (compression, predictor) in encodings(format) {
+                for samples in [1, 3] {
+                    let what = format!(
+                        "{} {samples} bands {compression:?} {predictor:?}",
+                        format.name()
+                    );
+                    let params = CogParams {
+                        tile_width: width as u32,
+                        tile_height: 5,
+                        overview_levels: 0,
+                        striped: true,
+                        compression,
+                        predictor,
+                        nodata: declared_nodata(format, true),
+                        format,
+                        ..CogParams::default()
+                    };
+                    let bands: Vec<TypedBand> = (0..samples)
+                        .map(|band| {
+                            pattern_band(format, (width, height), band as u64, params.nodata)
+                        })
+                        .collect();
+                    let levels = [bands];
+                    let bytes = written_tiles(width, height, &params, &levels);
+                    let ifd = &ifd_chain(&bytes)[0];
+                    assert_eq!(ifd.entry(273).map(|(_, count, _)| count), Some(5), "{what}");
+                    assert_eq!(ifd.value(278), Some(5), "{what}");
+                    assert_eq!(ifd.entry(322), None, "{what}");
+                    assert_reads_back(&bytes, &levels, &what);
+                    if compression == Compression::None {
+                        let (_, _, counts_at) = ifd.entry(279).unwrap();
+                        let last_strip_bytes = u32_at(&bytes, counts_at as usize + 4 * 4);
+                        let row_bytes = width * samples * format.bytes() as usize;
+                        assert_eq!(last_strip_bytes as usize, row_bytes, "{what}");
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn params_that_tiff_cannot_store_are_refused() {
+        let band = vec![pattern_band(SampleFormat::U16, (20, 10), 0, None)];
+        let refused = [
+            CogParams {
+                tile_width: 20,
+                overview_levels: 1,
+                striped: true,
+                ..CogParams::default()
+            },
+            CogParams {
+                tile_width: 16,
+                overview_levels: 0,
+                striped: true,
+                ..CogParams::default()
+            },
+            CogParams {
+                predictor: Predictor::Horizontal,
+                ..CogParams::default()
+            },
+            CogParams {
+                compression: Compression::Lzw,
+                predictor: Predictor::FloatingPoint,
+                ..CogParams::default()
+            },
+        ];
+        for params in refused {
+            let params = CogParams {
+                format: SampleFormat::U16,
+                nodata: None,
+                ..params
+            };
+            let mut file = io::Cursor::new(Vec::new());
+            let written = write_cog_tiles(
+                20,
+                10,
+                1,
+                &params,
+                |_, tile_col, tile_row| typed_tile_bytes(&band, tile_col, tile_row, &params),
+                &mut file,
+            );
+            assert!(
+                matches!(written, Err(Error::InvalidInput(_))),
+                "{params:?} was written"
+            );
         }
     }
 

@@ -25,9 +25,9 @@ mod zonal;
 pub use algebra::{BinaryOp, UnaryOp, reclassify};
 pub use banded::BandedRaster;
 pub use cog::{
-    CogParams, CogReader, CogTile, Overview, RangeRead, cog_tile_order, encoded_tile, extract_tile,
-    generate_overviews, typed_tile_bytes, write_cog, write_cog_bands, write_cog_encoded_tiles,
-    write_cog_tiles,
+    CogParams, CogReader, CogTile, Compression, Overview, Predictor, RangeRead, cog_tile_order,
+    encoded_tile, extract_tile, generate_overviews, typed_tile_bytes, write_cog, write_cog_bands,
+    write_cog_encoded_tiles, write_cog_tiles,
 };
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
 pub use error::Error;
