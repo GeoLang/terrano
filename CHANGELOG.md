@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-09: geotiff-reader is `geolang-geotiff-reader` 0.1.0 from crates.io, the version
+  projicio-core 0.2.1 takes, where it was the git rev 5ae9d44. The crate code is the same.
 - 2026-12-04: geotiff-reader moves from 34b82a5 to 5ae9d44, the rev projicio aa80cd9 pins,
   which reads big-endian TIFF and BigTIFF.
 - 2026-11-30: geotiff-reader moves from 743a653 to 34b82a5, the rev projicio pins, so
