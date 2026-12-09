@@ -12,7 +12,6 @@ mod focal;
 mod geotiff;
 pub mod grib;
 mod hydrology;
-pub mod netcdf;
 mod polygonize;
 mod raster;
 mod rasterize;

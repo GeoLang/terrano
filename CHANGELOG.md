@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+
+- 2026-12-09: the `netcdf` module. geoplumb reads NetCDF through netcdf-reader, and nothing else called it.
+
 ### Added
 
 - 2026-12-09: the writer compresses with LZW (TIFF code 5) through weezl and ZSTD (code 50000) through ruzstd at
