@@ -268,12 +268,76 @@ fn write_bands<W: Write>(
     Ok(())
 }
 
+fn level_sizes(width: usize, height: usize, params: &CogParams) -> Vec<(usize, usize)> {
+    (0..=params.overview_levels)
+        .map(|level| (width.div_ceil(1 << level), height.div_ceil(1 << level)))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CogTile {
+    pub level: usize,
+    pub col: usize,
+    pub row: usize,
+}
+
+pub fn cog_tile_order(width: usize, height: usize, params: &CogParams) -> Vec<CogTile> {
+    let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
+    level_sizes(width, height, params)
+        .iter()
+        .enumerate()
+        .rev()
+        .flat_map(|(level, &(level_width, level_height))| {
+            (0..level_height.div_ceil(tile_height)).flat_map(move |row| {
+                (0..level_width.div_ceil(tile_width)).map(move |col| CogTile { level, col, row })
+            })
+        })
+        .collect()
+}
+
+pub fn encoded_tile(raw: Vec<u8>, params: &CogParams) -> Result<Vec<u8>, Error> {
+    if params.deflate {
+        return Ok(deflated(&raw)?);
+    }
+    Ok(raw)
+}
+
 pub fn write_cog_tiles<W: Write + Seek>(
     width: usize,
     height: usize,
     samples: usize,
     params: &CogParams,
     mut tile_samples: impl FnMut(usize, usize, usize) -> Result<Vec<u8>, Error>,
+    writer: &mut W,
+) -> Result<(), Error> {
+    let tile_bytes = params.tile_width as usize
+        * params.tile_height as usize
+        * samples
+        * params.format.bytes() as usize;
+    let tiles = cog_tile_order(width, height, params)
+        .into_iter()
+        .map(|tile| {
+            let raw = tile_samples(tile.level, tile.col, tile.row)?;
+            if raw.len() != tile_bytes {
+                return Err(Error::InvalidInput(format!(
+                    "tile {},{} of level {} has {} bytes, expected {tile_bytes}",
+                    tile.col,
+                    tile.row,
+                    tile.level,
+                    raw.len()
+                )));
+            }
+            encoded_tile(raw, params)
+        });
+    write_cog_encoded_tiles(width, height, samples, params, tiles, writer)
+}
+
+pub fn write_cog_encoded_tiles<W: Write + Seek>(
+    width: usize,
+    height: usize,
+    samples: usize,
+    params: &CogParams,
+    tiles: impl IntoIterator<Item = Result<Vec<u8>, Error>>,
     writer: &mut W,
 ) -> Result<(), Error> {
     if samples == 0 || width == 0 || height == 0 {
@@ -284,32 +348,25 @@ pub fn write_cog_tiles<W: Write + Seek>(
     check_nodata(params.format, params.nodata)?;
     check_palette(params, samples)?;
     let geo_tags = geo_key_tags(&declaring_pixel_is_area(&params.geo_keys))?;
-    let sizes: Vec<(usize, usize)> = (0..=params.overview_levels)
-        .map(|level| (width.div_ceil(1 << level), height.div_ceil(1 << level)))
-        .collect();
-    let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
-    let tile_bytes = tile_width * tile_height * samples * params.format.bytes() as usize;
+    let sizes = level_sizes(width, height, params);
     let header_bytes = 8 + ifd_layouts(&sizes, samples, params, &geo_tags)
         .iter()
         .map(IfdLayout::total)
         .sum::<usize>();
     writer.seek(SeekFrom::Start(header_bytes as u64))?;
+    let order = cog_tile_order(width, height, params);
     let mut tile_byte_counts: Vec<Vec<u32>> = vec![Vec::new(); sizes.len()];
-    for (level, &(level_width, level_height)) in sizes.iter().enumerate().rev() {
-        for tile_row in 0..level_height.div_ceil(tile_height) {
-            for tile_col in 0..level_width.div_ceil(tile_width) {
-                let raw = tile_samples(level, tile_col, tile_row)?;
-                if raw.len() != tile_bytes {
-                    return Err(Error::InvalidInput(format!(
-                        "tile {tile_col},{tile_row} of level {level} has {} bytes, expected {tile_bytes}",
-                        raw.len()
-                    )));
-                }
-                let tile = if params.deflate { deflated(&raw)? } else { raw };
-                writer.write_all(&tile)?;
-                tile_byte_counts[level].push(tile.len() as u32);
-            }
-        }
+    let mut tiles = tiles.into_iter();
+    for (written, place) in order.iter().enumerate() {
+        let Some(tile) = tiles.next() else {
+            return Err(Error::InvalidInput(format!(
+                "the cog got {written} of its {} tiles",
+                order.len()
+            )));
+        };
+        let tile = tile?;
+        writer.write_all(&tile)?;
+        tile_byte_counts[place.level].push(tile.len() as u32);
     }
     writer.seek(SeekFrom::Start(0))?;
     writer.write_all(&cog_header(

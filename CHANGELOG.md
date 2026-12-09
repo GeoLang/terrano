@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-09: `write_cog_encoded_tiles` writes a COG from tiles encoded elsewhere, in the
+  order `cog_tile_order` gives, and `encoded_tile` deflates a tile when the params ask for
+  it, so a caller can encode tiles on several threads. `write_cog_tiles` runs on the three.
+  flate2 is built with its zlib-rs backend, which every crate in the build then shares,
+  geotiff-reader's inflate included.
 - 2026-12-09: geotiff-reader is `geolang-geotiff-reader` 0.1.0 from crates.io, the version
   projicio-core 0.2.1 takes, where it was the git rev 5ae9d44. The crate code is the same.
 - 2026-12-04: geotiff-reader moves from 34b82a5 to 5ae9d44, the rev projicio aa80cd9 pins,
