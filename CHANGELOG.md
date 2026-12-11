@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- 2026-12-10: `CogReader::meta()` returns a `Result`, failing for a GeoTIFF without a pixel grid, and `georeferencing()` and `geo_keys()` give what such a file has. `Georeferencing`, `GT_RASTER_TYPE_KEY` and `RASTER_PIXEL_IS_AREA` are re-exported from geolang-geotiff-reader. The workspace patches geolang-geotiff-reader to its local `gdal-defaults` branch until it releases.
+- 2026-12-10: `CogReader::meta()` returns a `Result`, failing for a GeoTIFF without a pixel grid, and `georeferencing()` and `geo_keys()` give what such a file has. `Georeferencing`, `GT_RASTER_TYPE_KEY` and `RASTER_PIXEL_IS_AREA` are re-exported from geolang-geotiff-reader. geolang-geotiff-reader is at 0.2.0.
 
 ### Removed
 
