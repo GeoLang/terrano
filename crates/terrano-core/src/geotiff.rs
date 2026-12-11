@@ -340,6 +340,7 @@ impl TypedBand {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn push_le_bytes(&self, index: usize, out: &mut Vec<u8>) {
         match_band!(
             self,

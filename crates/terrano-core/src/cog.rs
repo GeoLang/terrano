@@ -575,18 +575,11 @@ pub fn extract_tile(
     let y_start = tile_row * tile_height;
     let mut tile = vec![f64::NAN; tile_width * tile_height];
 
-    for ty in 0..tile_height {
-        let src_y = y_start + ty;
-        if src_y >= raster.height() {
-            break;
-        }
-        for tx in 0..tile_width {
-            let src_x = x_start + tx;
-            if src_x >= raster.width() {
-                break;
-            }
-            tile[ty * tile_width + tx] = raster.data()[src_y * raster.width() + src_x];
-        }
+    let columns = raster.width().saturating_sub(x_start).min(tile_width);
+    for ty in 0..tile_height.min(raster.height().saturating_sub(y_start)) {
+        let src = (y_start + ty) * raster.width() + x_start;
+        tile[ty * tile_width..ty * tile_width + columns]
+            .copy_from_slice(&raster.data()[src..src + columns]);
     }
 
     tile
@@ -704,22 +697,96 @@ pub fn typed_tile_bytes(
         .encode(absent_value(params.format, params.nodata), &mut absent);
     let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
     let rows = block_rows(params, height, tile_row);
-    let mut tile = Vec::with_capacity(tile_width * rows * bands.len() * absent.len());
-    for y in 0..rows {
-        let row = tile_row * tile_height + y;
-        for x in 0..tile_width {
-            let col = tile_col * tile_width + x;
-            let inside = col < width && row < height;
-            for band in bands {
-                if inside && !band.is_absent(row * width + col) {
-                    band.push_le_bytes(row * width + col, &mut tile);
-                } else {
-                    tile.extend_from_slice(&absent);
+    let pixel_bytes = absent.len() * bands.len();
+    let mut tile = absent.repeat(tile_width * rows * bands.len());
+    let first_col = tile_col * tile_width;
+    let columns = width.saturating_sub(first_col).min(tile_width);
+    let inside_rows = rows.min(height.saturating_sub(tile_row * tile_height));
+    for (band_index, band) in bands.iter().enumerate() {
+        let offset = band_index * absent.len();
+        for y in 0..inside_rows {
+            let start = (tile_row * tile_height + y) * width + first_col;
+            let samples = start..start + columns;
+            let out = &mut tile[y * tile_width * pixel_bytes..][..columns * pixel_bytes];
+            // integer bands have the tile's absent value as their nodata, so their samples go in unchanged
+            match band {
+                TypedBand::U8 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::I8 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::U16 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::I16 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::U32 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::I32 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::F32(grid) => {
+                    let values = &grid.values()[samples];
+                    interleave(values, out, pixel_bytes, offset);
+                    blank_absent(values, out, pixel_bytes, offset, &absent, |value| {
+                        value.is_nan()
+                    });
+                }
+                TypedBand::F64(raster) => {
+                    let values = &raster.data()[samples];
+                    interleave(values, out, pixel_bytes, offset);
+                    blank_absent(values, out, pixel_bytes, offset, &absent, |value| {
+                        raster.is_nodata(value)
+                    });
                 }
             }
         }
     }
     Ok(tile)
+}
+
+trait LittleEndian: Copy {
+    const BYTES: usize;
+
+    fn write_le(self, out: &mut [u8]);
+}
+
+macro_rules! impl_little_endian {
+    ($($sample:ty),*) => {$(
+        impl LittleEndian for $sample {
+            const BYTES: usize = size_of::<$sample>();
+
+            fn write_le(self, out: &mut [u8]) {
+                out.copy_from_slice(&self.to_le_bytes());
+            }
+        }
+    )*};
+}
+
+impl_little_endian!(u8, i8, u16, i16, u32, i32, f32, f64);
+
+fn interleave<T: LittleEndian>(values: &[T], out: &mut [u8], pixel_bytes: usize, offset: usize) {
+    for (pixel, &value) in out.chunks_exact_mut(pixel_bytes).zip(values) {
+        value.write_le(&mut pixel[offset..offset + T::BYTES]);
+    }
+}
+
+fn blank_absent<T: LittleEndian>(
+    values: &[T],
+    out: &mut [u8],
+    pixel_bytes: usize,
+    offset: usize,
+    absent: &[u8],
+    is_absent: impl Fn(T) -> bool,
+) {
+    for (pixel, &value) in out.chunks_exact_mut(pixel_bytes).zip(values) {
+        if is_absent(value) {
+            pixel[offset..offset + absent.len()].copy_from_slice(absent);
+        }
+    }
 }
 
 fn bands_to_tiles(
