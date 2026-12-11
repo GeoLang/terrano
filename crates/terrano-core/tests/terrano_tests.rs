@@ -612,7 +612,7 @@ fn test_cog_reader_reads_every_geokey_gdal_wrote_and_a_copy_keeps_them() {
     };
     for cog in [GDAL_LZW_BYTE_MASKED, GDAL_LZW_INT16_PREDICTOR_2] {
         let reader = CogReader::open(cog).unwrap();
-        let meta = reader.meta();
+        let meta = reader.meta().unwrap();
         assert_eq!(meta.geo_keys, gdal_wgs84);
         assert_eq!(meta.geo_keys.epsg(), Some(4326));
 
@@ -631,9 +631,9 @@ fn test_cog_reader_reads_every_geokey_gdal_wrote_and_a_copy_keeps_them() {
         let mut copy = Vec::new();
         write_cog(&window, &params, &mut copy).unwrap();
         let copied = CogReader::open(copy.as_slice()).unwrap();
-        assert_eq!(copied.meta().geo_keys, gdal_wgs84);
-        assert_eq!(copied.meta().origin_x, meta.origin_x);
-        assert_eq!(copied.meta().origin_y, meta.origin_y);
+        assert_eq!(copied.meta().unwrap().geo_keys, gdal_wgs84);
+        assert_eq!(copied.meta().unwrap().origin_x, meta.origin_x);
+        assert_eq!(copied.meta().unwrap().origin_y, meta.origin_y);
     }
 }
 

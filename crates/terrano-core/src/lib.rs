@@ -35,7 +35,8 @@ pub use geotiff::{
     SampleGrid, TypedBand, read_geotiff, read_geotiff_bands, write_geotiff, write_geotiff_bands,
 };
 pub use geotiff_reader::{
-    CogLevel, GeoKey, GeoKeyDirectory, GeoKeyValue, GeoTiffMetadata, SampleFormat,
+    CogLevel, GT_RASTER_TYPE_KEY, GeoKey, GeoKeyDirectory, GeoKeyValue, GeoTiffMetadata,
+    Georeferencing, RASTER_PIXEL_IS_AREA, SampleFormat,
 };
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use polygonize::{RegionPolygon, polygonize};

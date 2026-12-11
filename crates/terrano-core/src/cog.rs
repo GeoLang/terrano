@@ -23,7 +23,8 @@ use crate::banded::BandedRaster;
 use crate::geotiff::{GeoKeyTags, SampleGrid, TypedBand, declaring_pixel_is_area, geo_key_tags};
 use crate::raster::Raster;
 use geotiff_reader::{
-    CogLevel, GeoKeyDirectory, GeoTiffMetadata, Sample, SampleFormat, TypedSamples, check_nodata,
+    CogLevel, GeoKeyDirectory, GeoTiffMetadata, Georeferencing, Sample, SampleFormat, TypedSamples,
+    check_nodata,
 };
 use std::io::{Seek, SeekFrom, Write};
 
@@ -1200,8 +1201,16 @@ impl<R: RangeRead> CogReader<R> {
         self.reader.levels()
     }
 
-    pub fn meta(&self) -> &GeoTiffMetadata {
-        self.reader.meta()
+    pub fn meta(&self) -> Result<&GeoTiffMetadata, Error> {
+        Ok(self.reader.meta()?)
+    }
+
+    pub fn georeferencing(&self) -> &Georeferencing {
+        self.reader.georeferencing()
+    }
+
+    pub fn geo_keys(&self) -> &GeoKeyDirectory {
+        self.reader.geo_keys()
     }
 
     pub fn select_level(&self, target_pixel_width: f64) -> usize {
@@ -1552,13 +1561,13 @@ mod tests {
     fn epsg_roundtrips_through_geokeys() {
         let (_, bytes) = write_test_cog(20, 20, 0, GeoKeyDirectory::projected(32632));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
-        assert_eq!(reader.meta().geo_keys.epsg(), Some(32632));
-        assert!((reader.meta().origin_x - 10.0).abs() < 1e-12);
-        assert!((reader.meta().pixel_width - 0.5).abs() < 1e-12);
+        assert_eq!(reader.meta().unwrap().geo_keys.epsg(), Some(32632));
+        assert!((reader.meta().unwrap().origin_x - 10.0).abs() < 1e-12);
+        assert!((reader.meta().unwrap().pixel_width - 0.5).abs() < 1e-12);
 
         let (_, bytes) = write_test_cog(20, 20, 0, GeoKeyDirectory::geographic(4326));
         let reader = CogReader::open(bytes.as_slice()).unwrap();
-        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
+        assert_eq!(reader.meta().unwrap().geo_keys.epsg(), Some(4326));
     }
 
     #[test]
@@ -1590,15 +1599,15 @@ mod tests {
 
         let reader = CogReader::open(first.as_slice()).unwrap();
         assert_eq!(
-            reader.meta().geo_keys,
+            reader.meta().unwrap().geo_keys,
             crate::geotiff::user_defined_lcc_keys()
         );
-        assert_eq!(reader.meta().geo_keys.epsg(), None);
+        assert_eq!(reader.meta().unwrap().geo_keys.epsg(), None);
         let window = reader.read_window(2, 0, 0, 10, 10).unwrap();
         assert_eq!(window.width(), 10);
 
         let copied = CogParams {
-            geo_keys: reader.meta().geo_keys.clone(),
+            geo_keys: reader.meta().unwrap().geo_keys.clone(),
             ..params
         };
         let mut copy = io::Cursor::new(Vec::new());
@@ -1621,7 +1630,7 @@ mod tests {
         write_cog(&test_raster(20, 20), &params, &mut bytes).unwrap();
         let reader = CogReader::open(bytes.get_ref().as_slice()).unwrap();
         assert_eq!(
-            reader.meta().geo_keys,
+            reader.meta().unwrap().geo_keys,
             crate::geotiff::user_defined_lcc_keys(),
             "GTRasterTypeGeoKey comes back as PixelIsArea"
         );

@@ -637,8 +637,8 @@ mod tests {
             3,
             "full resolution plus two overviews"
         );
-        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
-        assert_eq!(reader.meta().origin_x, 10.0);
+        assert_eq!(reader.meta().unwrap().geo_keys.epsg(), Some(4326));
+        assert_eq!(reader.meta().unwrap().origin_x, 10.0);
 
         let window = reader.read_window(0, 0, 0, width, height).unwrap();
         assert_eq!(window.get(0, 1).unwrap(), 1.0);
