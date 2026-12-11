@@ -1464,6 +1464,12 @@ impl<R: RangeRead> CogReader<R> {
         Ok(self.reader.meta()?)
     }
 
+    pub fn with_geotransform(self, geotransform: [f64; 6]) -> Self {
+        CogReader {
+            reader: self.reader.with_geotransform(geotransform),
+        }
+    }
+
     pub fn georeferencing(&self) -> &Georeferencing {
         self.reader.georeferencing()
     }
