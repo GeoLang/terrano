@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-11: `CogReader::with_overview_file` and `CogReader::with_mask_file` pass a GDAL `.ovr` or `.msk` to geolang-geotiff-reader's. geolang-geotiff-reader is at 0.2.3.
 - 2026-12-11: `CogReader::with_geotransform` passes a geotransform to geolang-geotiff-reader's. geolang-geotiff-reader is at 0.2.2, which also reads LERC and CCITT blocks.
 - 2026-12-11: `CogParams::mask` writes an internal transparency mask after each level's image IFD, as `gdal_translate`
   writes one from `-mask`: 1 bit, deflate, NewSubfileType 4, plus 1 on overviews. `encoded_mask_tile` encodes a mask

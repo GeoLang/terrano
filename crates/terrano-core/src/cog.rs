@@ -1470,6 +1470,18 @@ impl<R: RangeRead> CogReader<R> {
         }
     }
 
+    pub fn with_overview_file(self, overviews: R) -> Result<Self, Error> {
+        Ok(CogReader {
+            reader: self.reader.with_overview_file(Transport(overviews))?,
+        })
+    }
+
+    pub fn with_mask_file(self, masks: R) -> Result<Self, Error> {
+        Ok(CogReader {
+            reader: self.reader.with_mask_file(Transport(masks))?,
+        })
+    }
+
     pub fn georeferencing(&self) -> &Georeferencing {
         self.reader.georeferencing()
     }
