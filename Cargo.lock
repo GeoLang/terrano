@@ -384,9 +384,9 @@ checksum = "1d758ba1b47b00caf47f24925c0074ecb20d6dfcffe7f6d53395c0465674841a"
 
 [[package]]
 name = "geolang-geotiff-reader"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aefb90918e4e6ec9231786f535b67fe23f47b58f262d36f11a6370bcd3ef7265"
+checksum = "90afd8e7adfe6a893794ff7bc95298467ed4a8263d033b261c9e6b989db908b6"
 dependencies = [
  "flate2",
  "image-webp",

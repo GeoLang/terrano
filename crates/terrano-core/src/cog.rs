@@ -106,6 +106,7 @@ pub struct CogParams {
     pub format: SampleFormat,
     // tiff ColorMap entries as red, green and blue from 0 to 65535, one per sample value
     pub palette: Option<Vec<[u16; 3]>>,
+    pub mask: bool,
 }
 
 impl Default for CogParams {
@@ -125,6 +126,7 @@ impl Default for CogParams {
             nodata: Some(f64::NAN),
             format: SampleFormat::F64,
             palette: None,
+            mask: false,
         }
     }
 }
@@ -242,6 +244,11 @@ fn write_bands<W: Write>(
     params: &CogParams,
     writer: &mut W,
 ) -> Result<(), Error> {
+    if params.mask {
+        return Err(Error::InvalidInput(
+            "write_cog_encoded_tiles writes a mask, write_cog does not".into(),
+        ));
+    }
     let samples = bands.len();
     let first = bands
         .first()
@@ -282,7 +289,10 @@ fn write_bands<W: Write>(
         samples,
         params,
         &geo_tags,
-        &tile_byte_counts,
+        &BlockByteCounts {
+            image: tile_byte_counts,
+            mask: None,
+        },
     )?)?;
     for tiles in all_tile_data.iter().rev() {
         for tile in tiles {
@@ -406,6 +416,11 @@ pub fn write_cog_tiles<W: Write + Seek>(
     mut tile_samples: impl FnMut(usize, usize, usize) -> Result<Vec<u8>, Error>,
     writer: &mut W,
 ) -> Result<(), Error> {
+    if params.mask {
+        return Err(Error::InvalidInput(
+            "write_cog_encoded_tiles writes a mask, write_cog_tiles does not".into(),
+        ));
+    }
     let sizes = level_sizes(width, height, params);
     let tiles = cog_tile_order(width, height, params)
         .into_iter()
@@ -423,9 +438,50 @@ pub fn write_cog_tiles<W: Write + Seek>(
                     raw.len()
                 )));
             }
-            encoded_tile(raw, samples, params)
+            Ok(EncodedTile {
+                image: encoded_tile(raw, samples, params)?,
+                mask: None,
+            })
         });
     write_cog_encoded_tiles(width, height, samples, params, tiles, writer)
+}
+
+pub struct EncodedTile {
+    pub image: Vec<u8>,
+    pub mask: Option<Vec<u8>>,
+}
+
+pub fn encoded_mask_tile(
+    valid: &[bool],
+    width: usize,
+    tile_col: usize,
+    tile_row: usize,
+    params: &CogParams,
+) -> Result<Vec<u8>, Error> {
+    if width == 0 || !valid.len().is_multiple_of(width) {
+        return Err(Error::InvalidInput(format!(
+            "{} mask cells do not fill rows of {width}",
+            valid.len()
+        )));
+    }
+    let height = valid.len() / width;
+    let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
+    let rows = block_rows(params, height, tile_row);
+    let row_bytes = tile_width.div_ceil(8);
+    let mut packed = vec![0u8; row_bytes * rows];
+    for row in 0..rows {
+        let y = tile_row * tile_height + row;
+        for col in 0..tile_width {
+            let x = tile_col * tile_width + col;
+            if x < width && y < height && valid[y * width + x] {
+                // tiff fill order 1 packs the leftmost pixel into the high bit of each byte
+                packed[row * row_bytes + col / 8] |= 0x80 >> (col % 8);
+            }
+        }
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&packed)?;
+    Ok(encoder.finish()?)
 }
 
 pub fn write_cog_encoded_tiles<W: Write + Seek>(
@@ -433,7 +489,7 @@ pub fn write_cog_encoded_tiles<W: Write + Seek>(
     height: usize,
     samples: usize,
     params: &CogParams,
-    tiles: impl IntoIterator<Item = Result<Vec<u8>, Error>>,
+    tiles: impl IntoIterator<Item = Result<EncodedTile, Error>>,
     writer: &mut W,
 ) -> Result<(), Error> {
     if samples == 0 || width == 0 || height == 0 {
@@ -446,13 +502,13 @@ pub fn write_cog_encoded_tiles<W: Write + Seek>(
     check_blocks(width, params)?;
     let geo_tags = geo_key_tags(&declaring_pixel_is_area(&params.geo_keys))?;
     let sizes = level_sizes(width, height, params);
-    let header_bytes = 8 + ifd_layouts(&sizes, samples, params, &geo_tags)
+    let header_bytes = 8 + ifd_sizes(&sizes, samples, params, &geo_tags)
         .iter()
-        .map(IfdLayout::total)
         .sum::<usize>();
     writer.seek(SeekFrom::Start(header_bytes as u64))?;
     let order = cog_tile_order(width, height, params);
     let mut tile_byte_counts: Vec<Vec<u32>> = vec![Vec::new(); sizes.len()];
+    let mut mask_byte_counts: Vec<Vec<u32>> = vec![Vec::new(); sizes.len()];
     let mut tiles = tiles.into_iter();
     for (written, place) in order.iter().enumerate() {
         let Some(tile) = tiles.next() else {
@@ -462,8 +518,27 @@ pub fn write_cog_encoded_tiles<W: Write + Seek>(
             )));
         };
         let tile = tile?;
-        writer.write_all(&tile)?;
-        tile_byte_counts[place.level].push(tile.len() as u32);
+        writer.write_all(&tile.image)?;
+        tile_byte_counts[place.level].push(tile.image.len() as u32);
+        match (params.mask, tile.mask) {
+            (true, Some(mask)) => {
+                writer.write_all(&mask)?;
+                mask_byte_counts[place.level].push(mask.len() as u32);
+            }
+            (false, None) => {}
+            (true, None) => {
+                return Err(Error::InvalidInput(format!(
+                    "tile {},{} of level {} has no mask, and CogParams::mask asks for one",
+                    place.col, place.row, place.level
+                )));
+            }
+            (false, Some(_)) => {
+                return Err(Error::InvalidInput(format!(
+                    "tile {},{} of level {} has a mask, and CogParams::mask is false",
+                    place.col, place.row, place.level
+                )));
+            }
+        }
     }
     writer.seek(SeekFrom::Start(0))?;
     writer.write_all(&cog_header(
@@ -471,9 +546,35 @@ pub fn write_cog_encoded_tiles<W: Write + Seek>(
         samples,
         params,
         &geo_tags,
-        &tile_byte_counts,
+        &BlockByteCounts {
+            image: tile_byte_counts,
+            mask: params.mask.then_some(mask_byte_counts),
+        },
     )?)?;
     Ok(())
+}
+
+struct BlockByteCounts {
+    image: Vec<Vec<u32>>,
+    mask: Option<Vec<Vec<u32>>>,
+}
+
+// image ifd of each level, then its mask ifd when CogParams::mask is set
+fn ifd_sizes(
+    sizes: &[(usize, usize)],
+    samples: usize,
+    params: &CogParams,
+    geo_tags: &GeoKeyTags,
+) -> Vec<usize> {
+    ifd_layouts(sizes, samples, params, geo_tags)
+        .iter()
+        .flat_map(|layout| {
+            let mask = params
+                .mask
+                .then(|| mask_ifd_bytes(layout.n_tiles, layout.striped));
+            std::iter::once(layout.total()).chain(mask)
+        })
+        .collect()
 }
 
 fn ifd_layouts(
@@ -509,24 +610,30 @@ fn cog_header(
     samples: usize,
     params: &CogParams,
     geo_tags: &GeoKeyTags,
-    tile_byte_counts: &[Vec<u32>],
+    byte_counts: &BlockByteCounts,
 ) -> Result<Vec<u8>, Error> {
     // per-ifd byte footprint decides every offset up front
     let layouts = ifd_layouts(sizes, samples, params, geo_tags);
-    let mut ifd_starts = Vec::with_capacity(layouts.len());
+    let ifd_bytes = ifd_sizes(sizes, samples, params, geo_tags);
+    let mut ifd_starts = Vec::with_capacity(ifd_bytes.len());
     let mut at = 8usize;
-    for layout in &layouts {
+    for bytes in &ifd_bytes {
         ifd_starts.push(at);
-        at += layout.total();
+        at += bytes;
     }
 
     // a viewer reading coarse-to-fine wants the small levels first, and the
     // cog spec requires that order
     let mut tile_offsets: Vec<Vec<u32>> = vec![Vec::new(); sizes.len()];
+    let mut mask_offsets: Vec<Vec<u32>> = vec![Vec::new(); sizes.len()];
     for level in (0..sizes.len()).rev() {
-        for &count in &tile_byte_counts[level] {
+        for (index, &count) in byte_counts.image[level].iter().enumerate() {
             tile_offsets[level].push(at as u32);
             at += count as usize;
+            if let Some(mask) = &byte_counts.mask {
+                mask_offsets[level].push(at as u32);
+                at += mask[level][index] as usize;
+            }
         }
     }
     if at > u32::MAX as usize {
@@ -535,14 +642,17 @@ fn cog_header(
         ));
     }
 
+    let ifds_per_level = if byte_counts.mask.is_some() { 2 } else { 1 };
+    let next_ifd_offset = |ifd: usize| ifd_starts.get(ifd + 1).map_or(0, |&start| start as u32);
     let mut header = Vec::new();
     header.extend_from_slice(b"II");
     push_u16(&mut header, 42);
     push_u32(&mut header, 8);
     for (level, &(width, height)) in sizes.iter().enumerate() {
         let factor = f64::from(1u32 << level);
+        let image_ifd = level * ifds_per_level;
         let ifd = build_ifd(&IfdArgs {
-            base: ifd_starts[level] as u32,
+            base: ifd_starts[image_ifd] as u32,
             width: width as u32,
             height: height as u32,
             layout: &layouts[level],
@@ -551,13 +661,95 @@ fn cog_header(
             params,
             geo_tags,
             tile_offsets: &tile_offsets[level],
-            tile_byte_counts: &tile_byte_counts[level],
-            next_ifd_offset: ifd_starts.get(level + 1).map_or(0, |&start| start as u32),
+            tile_byte_counts: &byte_counts.image[level],
+            next_ifd_offset: next_ifd_offset(image_ifd),
         });
-        debug_assert_eq!(ifd.len(), layouts[level].total());
+        debug_assert_eq!(ifd.len(), ifd_bytes[image_ifd]);
         header.extend_from_slice(&ifd);
+        if let Some(mask) = &byte_counts.mask {
+            let mask_ifd = build_mask_ifd(&MaskIfdArgs {
+                base: ifd_starts[image_ifd + 1] as u32,
+                width: width as u32,
+                height: height as u32,
+                overview: level > 0,
+                params,
+                tile_offsets: &mask_offsets[level],
+                tile_byte_counts: &mask[level],
+                next_ifd_offset: next_ifd_offset(image_ifd + 1),
+            });
+            debug_assert_eq!(mask_ifd.len(), ifd_bytes[image_ifd + 1]);
+            header.extend_from_slice(&mask_ifd);
+        }
     }
     Ok(header)
+}
+
+fn mask_ifd_entries(striped: bool) -> usize {
+    if striped { 12 } else { 13 }
+}
+
+fn mask_ifd_bytes(n_tiles: usize, striped: bool) -> usize {
+    let arrays = if n_tiles > 1 { n_tiles * 8 } else { 0 };
+    2 + mask_ifd_entries(striped) * 12 + 4 + arrays
+}
+
+struct MaskIfdArgs<'a> {
+    base: u32,
+    width: u32,
+    height: u32,
+    overview: bool,
+    params: &'a CogParams,
+    tile_offsets: &'a [u32],
+    tile_byte_counts: &'a [u32],
+    next_ifd_offset: u32,
+}
+
+fn build_mask_ifd(args: &MaskIfdArgs<'_>) -> Vec<u8> {
+    let striped = args.params.striped;
+    let n_tiles = args.tile_offsets.len();
+    let arrays_off = args.base + (2 + mask_ifd_entries(striped) * 12 + 4) as u32;
+    let (offsets_value, byte_counts_value) = if n_tiles == 1 {
+        (args.tile_offsets[0], args.tile_byte_counts[0])
+    } else {
+        (arrays_off, arrays_off + n_tiles as u32 * 4)
+    };
+    let mut buf = Vec::with_capacity(mask_ifd_bytes(n_tiles, striped));
+    push_u16(&mut buf, mask_ifd_entries(striped) as u16);
+    // tiff NewSubfileType 4 marks a transparency mask, and 1 adds reduced resolution
+    push_entry(&mut buf, 254, 4, 1, if args.overview { 5 } else { 4 });
+    push_entry(&mut buf, 256, 3, 1, args.width);
+    push_entry(&mut buf, 257, 3, 1, args.height);
+    push_entry(&mut buf, 258, 3, 1, 1);
+    // tiff compression 8 is zlib deflate, which gdal CreateMaskBand writes
+    push_entry(&mut buf, 259, 3, 1, 8);
+    // tiff PhotometricInterpretation 4 is a transparency mask
+    push_entry(&mut buf, 262, 3, 1, 4);
+    if striped {
+        push_entry(&mut buf, 273, 4, n_tiles as u32, offsets_value);
+    }
+    push_entry(&mut buf, 277, 3, 1, 1);
+    if striped {
+        push_entry(&mut buf, 278, 4, 1, args.params.tile_height);
+        push_entry(&mut buf, 279, 4, n_tiles as u32, byte_counts_value);
+    }
+    push_entry(&mut buf, 284, 3, 1, 1);
+    if !striped {
+        push_entry(&mut buf, 322, 3, 1, args.params.tile_width);
+        push_entry(&mut buf, 323, 3, 1, args.params.tile_height);
+        push_entry(&mut buf, 324, 4, n_tiles as u32, offsets_value);
+        push_entry(&mut buf, 325, 4, n_tiles as u32, byte_counts_value);
+    }
+    push_entry(&mut buf, 339, 3, 1, 1);
+    push_u32(&mut buf, args.next_ifd_offset);
+    if n_tiles > 1 {
+        for &offset in args.tile_offsets {
+            push_u32(&mut buf, offset);
+        }
+        for &count in args.tile_byte_counts {
+            push_u32(&mut buf, count);
+        }
+    }
+    buf
 }
 
 /// Serve a specific tile from a COG-structured raster.
@@ -1333,6 +1525,34 @@ impl<R: RangeRead> CogReader<R> {
             .map(|samples| typed_band(samples, cols, rows, layout.pixel_width, layout.nodata()))
             .collect()
     }
+
+    pub fn read_window_masked(
+        &self,
+        level: usize,
+        col0: usize,
+        row0: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Result<MaskedBands, Error> {
+        let read = self
+            .reader
+            .read_window_masked(level, col0, row0, cols, rows)?;
+        let layout = &self.reader.levels()[level];
+        let bands = read
+            .bands
+            .into_iter()
+            .map(|samples| typed_band(samples, cols, rows, layout.pixel_width, layout.nodata()))
+            .collect::<Result<_, _>>()?;
+        Ok(MaskedBands {
+            bands,
+            valid: read.valid,
+        })
+    }
+}
+
+pub struct MaskedBands {
+    pub bands: Vec<TypedBand>,
+    pub valid: Vec<bool>,
 }
 
 #[cfg(test)]
@@ -2756,6 +2976,85 @@ mod tests {
                         let last_strip_bytes = u32_at(&bytes, counts_at as usize + 4 * 4);
                         let row_bytes = width * samples * format.bytes() as usize;
                         assert_eq!(last_strip_bytes as usize, row_bytes, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_tiles_and_strips_read_back_with_their_mask() {
+        let (width, height) = (37usize, 21usize);
+        let opaque = |col: usize, row: usize| !(col * 3 + row).is_multiple_of(4);
+        for striped in [false, true] {
+            let what = format!("striped {striped}");
+            let params = CogParams {
+                tile_width: if striped { width as u32 } else { 16 },
+                tile_height: if striped { 5 } else { 16 },
+                overview_levels: if striped { 0 } else { 1 },
+                striped,
+                compression: Compression::Deflate,
+                nodata: None,
+                format: SampleFormat::U8,
+                mask: true,
+                ..CogParams::default()
+            };
+            let sizes = level_sizes(width, height, &params);
+            let levels: Vec<(Vec<TypedBand>, Vec<bool>)> = sizes
+                .iter()
+                .enumerate()
+                .map(|(level, &size)| {
+                    let bands = (0..3)
+                        .map(|band| {
+                            pattern_band(SampleFormat::U8, size, (level * 3 + band) as u64, None)
+                        })
+                        .collect();
+                    let valid = (0..size.0 * size.1)
+                        .map(|index| opaque(index % size.0, index / size.0 + level))
+                        .collect();
+                    (bands, valid)
+                })
+                .collect();
+            let tiles = cog_tile_order(width, height, &params)
+                .into_iter()
+                .map(|tile| {
+                    let (bands, valid) = &levels[tile.level];
+                    Ok(EncodedTile {
+                        image: encoded_tile(
+                            typed_tile_bytes(bands, tile.col, tile.row, &params)?,
+                            3,
+                            &params,
+                        )?,
+                        mask: Some(encoded_mask_tile(
+                            valid,
+                            bands[0].width(),
+                            tile.col,
+                            tile.row,
+                            &params,
+                        )?),
+                    })
+                });
+            let mut file = io::Cursor::new(Vec::new());
+            write_cog_encoded_tiles(width, height, 3, &params, tiles, &mut file).unwrap();
+            let bytes = file.into_inner();
+            let chain = ifd_chain(&bytes);
+            assert_eq!(chain.len(), 2 * sizes.len(), "{what}");
+            assert_eq!(chain[1].value(254), Some(4), "{what}");
+            assert_eq!(chain[1].value(262), Some(4), "{what}");
+            let reader = CogReader::open(bytes.as_slice()).unwrap();
+            for (level, (bands, valid)) in levels.iter().enumerate() {
+                let (cols, rows) = (bands[0].width(), bands[0].height());
+                assert!(reader.levels()[level].masked(), "{what} level {level}");
+                let read = reader.read_window_masked(level, 0, 0, cols, rows).unwrap();
+                assert_eq!(&read.valid, valid, "{what} level {level}");
+                for (band, (got, want)) in read.bands.iter().zip(bands).enumerate() {
+                    let (got, want) = (got.to_raster(), want.to_raster());
+                    for index in (0..cols * rows).filter(|&index| valid[index]) {
+                        assert_eq!(
+                            got.data()[index],
+                            want.data()[index],
+                            "{what} level {level} band {band} cell {index}"
+                        );
                     }
                 }
             }

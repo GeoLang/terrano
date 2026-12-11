@@ -456,6 +456,7 @@ pub fn write_cog_bands(
         nodata: Some(nodata),
         format,
         palette: None,
+        mask: false,
     };
     let mut out = Vec::new();
     terrano_core::write_cog_bands(&bands, &params, &mut out)
