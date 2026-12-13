@@ -121,6 +121,10 @@ writes one. `CogLevel::palette` reads the ColorMap back.
 
 ## Plain GeoTIFF
 
+For reads, `CogReader::with_overview_file` and `with_mask_file` accept GDAL
+`.ovr` and `.msk` sidecars supplied by the caller. An external overview or
+mask applies when the TIFF lacks the corresponding internal data.
+
 `write_cog_tiles` with `overview_levels: 0` writes a GeoTIFF without
 overviews, the file `gdal_translate -co` writes. `CogParams::compression` is
 `None`, `Deflate`, `Lzw` or `Zstd`, and `CogParams::predictor` is `Horizontal`
