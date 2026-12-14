@@ -23,8 +23,8 @@ use crate::banded::BandedRaster;
 use crate::geotiff::{GeoKeyTags, SampleGrid, TypedBand, declaring_pixel_is_area, geo_key_tags};
 use crate::raster::Raster;
 use geotiff_reader::{
-    CogLevel, GeoKeyDirectory, GeoTiffMetadata, Georeferencing, Sample, SampleFormat, TypedSamples,
-    check_nodata,
+    CogLevel, GeoKeyDirectory, GeoTiffMetadata, Georeferencing, RpcCoefficients, Sample,
+    SampleFormat, TypedSamples, check_nodata,
 };
 use std::io::{Seek, SeekFrom, Write};
 
@@ -1488,6 +1488,10 @@ impl<R: RangeRead> CogReader<R> {
 
     pub fn geo_keys(&self) -> &GeoKeyDirectory {
         self.reader.geo_keys()
+    }
+
+    pub fn rpc_coefficients(&self) -> Result<Option<RpcCoefficients>, Error> {
+        Ok(self.reader.rpc_coefficients()?)
     }
 
     pub fn select_level(&self, target_pixel_width: f64) -> usize {

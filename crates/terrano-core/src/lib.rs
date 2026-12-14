@@ -36,7 +36,7 @@ pub use geotiff::{
 };
 pub use geotiff_reader::{
     CogLevel, GT_RASTER_TYPE_KEY, GeoKey, GeoKeyDirectory, GeoKeyValue, GeoTiffMetadata,
-    Georeferencing, RASTER_PIXEL_IS_AREA, SampleFormat,
+    Georeferencing, RASTER_PIXEL_IS_AREA, RpcCoefficients, SampleFormat,
 };
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use polygonize::{RegionPolygon, polygonize};
