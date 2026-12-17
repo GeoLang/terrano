@@ -15,6 +15,10 @@ pub(crate) struct GeoKeyTags {
 
 pub(crate) fn declaring_pixel_is_area(directory: &GeoKeyDirectory) -> GeoKeyDirectory {
     let mut declared = directory.clone();
+    // gdal reads a file with any geokey, GTRasterTypeGeoKey alone included, as one with a crs
+    if directory.keys.is_empty() {
+        return declared;
+    }
     if !directory
         .keys
         .iter()

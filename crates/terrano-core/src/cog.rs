@@ -1925,6 +1925,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cog_without_a_crs_gets_no_geo_keys() {
+        let params = CogParams {
+            geo_keys: GeoKeyDirectory::default(),
+            ..CogParams::default()
+        };
+        let mut bytes = io::Cursor::new(Vec::new());
+        write_cog(&test_raster(16, 16), &params, &mut bytes).unwrap();
+        let reader = CogReader::open(bytes.get_ref().as_slice()).unwrap();
+        assert!(reader.geo_keys().keys.is_empty());
+    }
+
+    #[test]
     fn write_cog_declares_pixel_is_area_when_the_keys_leave_it_out() {
         let mut geo_keys = crate::geotiff::user_defined_lcc_keys();
         geo_keys.keys.retain(|key| key.id != 1025);

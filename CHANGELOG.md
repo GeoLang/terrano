@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-17: the COG writer adds no GTRasterTypeGeoKey to empty `geo_keys`. GDAL read such a file as one with an unnamed LOCAL_CS.
 - 2026-12-11: rust-version is 1.92, which geolang-geotiff-reader needs for its CCITT decoder.
 - 2026-12-11: `write_cog_encoded_tiles` takes `EncodedTile { image, mask }` items, where it took encoded bytes.
 - 2026-12-10: `CogReader::meta()` returns a `Result`, failing for a GeoTIFF without a pixel grid, and `georeferencing()` and `geo_keys()` give what such a file has. `Georeferencing`, `GT_RASTER_TYPE_KEY` and `RASTER_PIXEL_IS_AREA` are re-exported from geolang-geotiff-reader. geolang-geotiff-reader is at 0.2.0.
