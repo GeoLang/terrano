@@ -2,15 +2,16 @@
 //! browser hands typed arrays across the boundary without a Raster type on the
 //! JS side. Every function takes (data, width, height, cell_size, nodata) plus
 //! its own parameters and returns a new buffer of the same shape, except
-//! `focalStats`, whose window is measured in cells. Contours
+//! `focalStats`, whose window is measured in cells. `hillshade`, `slope` and
+//! `aspect` take cell_size_x and cell_size_y in place of cell_size. Contours
 //! come back flat-encoded, [level, vertex_count, x0, y0, x1, y1, ...] per
 //! line, because nested structs would otherwise be serialized per vertex.
 //! Polygons nest one level deeper: [value, ring_count, (vertex_count, x0, y0,
 //! ...) per ring], exterior ring first.
 
 use terrano_core::{
-    BandedRaster, BinaryOp, CogParams, Compression, FocalStat, GeoKeyDirectory, Neighborhood,
-    Predictor, Raster, RegionPolygon, SampleFormat, UnaryOp,
+    BandedRaster, BinaryOp, CellSpacing, CogParams, Compression, FocalStat, GeoKeyDirectory,
+    Neighborhood, Predictor, Raster, RegionPolygon, SampleFormat, UnaryOp,
 };
 use wasm_bindgen::prelude::*;
 
@@ -54,18 +55,24 @@ fn raster(
         .map_err(|e| JsError::new(&e.to_string()))
 }
 
+#[expect(clippy::too_many_arguments)]
 #[wasm_bindgen]
 pub fn hillshade(
     data: &[f64],
     width: usize,
     height: usize,
-    cell_size: f64,
+    cell_size_x: f64,
+    cell_size_y: f64,
     nodata: f64,
     azimuth: f64,
     altitude: f64,
 ) -> Result<Vec<f64>, JsError> {
-    let dem = raster(data, width, height, cell_size, nodata)?;
-    Ok(terrano_core::hillshade(&dem, azimuth, altitude).into_data())
+    let dem = raster(data, width, height, cell_size_x, nodata)?;
+    let spacing = CellSpacing {
+        x: cell_size_x,
+        y: cell_size_y,
+    };
+    Ok(terrano_core::hillshade_with_spacing(&dem, spacing, azimuth, altitude).into_data())
 }
 
 #[wasm_bindgen]
@@ -73,11 +80,16 @@ pub fn slope(
     data: &[f64],
     width: usize,
     height: usize,
-    cell_size: f64,
+    cell_size_x: f64,
+    cell_size_y: f64,
     nodata: f64,
 ) -> Result<Vec<f64>, JsError> {
-    let dem = raster(data, width, height, cell_size, nodata)?;
-    Ok(terrano_core::slope(&dem).into_data())
+    let dem = raster(data, width, height, cell_size_x, nodata)?;
+    let spacing = CellSpacing {
+        x: cell_size_x,
+        y: cell_size_y,
+    };
+    Ok(terrano_core::slope_with_spacing(&dem, spacing).into_data())
 }
 
 #[wasm_bindgen]
@@ -85,11 +97,16 @@ pub fn aspect(
     data: &[f64],
     width: usize,
     height: usize,
-    cell_size: f64,
+    cell_size_x: f64,
+    cell_size_y: f64,
     nodata: f64,
 ) -> Result<Vec<f64>, JsError> {
-    let dem = raster(data, width, height, cell_size, nodata)?;
-    Ok(terrano_core::aspect(&dem).into_data())
+    let dem = raster(data, width, height, cell_size_x, nodata)?;
+    let spacing = CellSpacing {
+        x: cell_size_x,
+        y: cell_size_y,
+    };
+    Ok(terrano_core::aspect_with_spacing(&dem, spacing).into_data())
 }
 
 #[wasm_bindgen(js_name = fillSinks)]
@@ -481,7 +498,7 @@ mod tests {
     #[test]
     fn hillshade_matches_core_and_keeps_shape() {
         let dem = ramp(5, 5);
-        let out = hillshade(&dem, 5, 5, 30.0, NODATA, 315.0, 45.0).unwrap();
+        let out = hillshade(&dem, 5, 5, 30.0, 30.0, NODATA, 315.0, 45.0).unwrap();
         assert_eq!(out.len(), 25);
         let core = terrano_core::hillshade(
             &Raster::from_vec(5, 5, dem, 30.0, NODATA).unwrap(),
@@ -495,9 +512,19 @@ mod tests {
 
     #[test]
     fn slope_of_a_flat_raster_is_zero_inside_the_border() {
-        let out = slope(&[7.0; 16], 4, 4, 10.0, NODATA).unwrap();
+        let out = slope(&[7.0; 16], 4, 4, 10.0, 10.0, NODATA).unwrap();
         assert_eq!(out[5], 0.0);
         assert_eq!(out[0], NODATA, "border cells have no gradient");
+    }
+
+    #[test]
+    fn slope_and_aspect_take_the_x_and_y_cell_size() {
+        // 1 m up per 2 m column and per 1 m row
+        let dem: Vec<f64> = (0..9).map(|i| (i % 3 + i / 3) as f64).collect();
+        let degrees = slope(&dem, 3, 3, 2.0, 1.0, NODATA).unwrap()[4];
+        let facing = aspect(&dem, 3, 3, 2.0, 1.0, NODATA).unwrap()[4];
+        assert!((degrees - 48.189685).abs() < 1e-6, "slope {degrees}");
+        assert!((facing - 333.434949).abs() < 1e-6, "aspect {facing}");
     }
 
     #[test]

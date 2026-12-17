@@ -42,7 +42,10 @@ pub use hydrology::{flow_accumulation, flow_direction};
 pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;
-pub use terrain::{aspect, hillshade, slope};
+pub use terrain::{
+    CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
+    slope_with_spacing,
+};
 pub use timeseries::{ChangeResult, CompositeMethod, PhenologyMetrics, RasterStack, TrendResult};
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
 pub use watershed::{stream_order, watershed};

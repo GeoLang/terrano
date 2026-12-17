@@ -4,8 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-17: terrano-wasm's `hillshade`, `slope` and `aspect` take `cell_size_x` and `cell_size_y` where they took one `cell_size`. A raster in degrees has narrower cells east to west than north to south, so its north to south gradients came out twice too steep at 60 degrees latitude.
+
 ### Added
 
+- 2026-12-17: `slope_with_spacing`, `aspect_with_spacing` and `hillshade_with_spacing` take a `CellSpacing { x, y }`. `slope`, `aspect` and `hillshade` use the raster's cell size for both.
 - 2026-12-13: `CogReader::rpc_coefficients` returns geolang-geotiff-reader's `RpcCoefficients` from the GeoTIFF RPCCoefficientTag, and `RpcCoefficients` is re-exported. geolang-geotiff-reader is at 0.2.4.
 - 2026-12-11: `CogReader::with_overview_file` and `CogReader::with_mask_file` pass a GDAL `.ovr` or `.msk` to geolang-geotiff-reader's. geolang-geotiff-reader is at 0.2.3.
 - 2026-12-11: `CogReader::with_geotransform` passes a geotransform to geolang-geotiff-reader's. geolang-geotiff-reader is at 0.2.2, which also reads LERC and CCITT blocks.

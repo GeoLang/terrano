@@ -1,5 +1,20 @@
 use crate::Raster;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CellSpacing {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl CellSpacing {
+    fn square(dem: &Raster) -> Self {
+        Self {
+            x: dem.cell_size,
+            y: dem.cell_size,
+        }
+    }
+}
+
 /// Compute hillshade from a DEM raster.
 ///
 /// # Parameters
@@ -7,13 +22,22 @@ use crate::Raster;
 /// - `azimuth`: Sun azimuth in degrees (0=N, 90=E, 180=S, 270=W)
 /// - `altitude`: Sun altitude angle in degrees above horizon
 pub fn hillshade(dem: &Raster, azimuth: f64, altitude: f64) -> Raster {
+    hillshade_with_spacing(dem, CellSpacing::square(dem), azimuth, altitude)
+}
+
+pub fn hillshade_with_spacing(
+    dem: &Raster,
+    spacing: CellSpacing,
+    azimuth: f64,
+    altitude: f64,
+) -> Raster {
     let az = azimuth.to_radians();
     let alt = altitude.to_radians();
     let mut result = Raster::new(dem.width(), dem.height(), dem.cell_size, dem.nodata);
 
     for row in 1..dem.height() - 1 {
         for col in 1..dem.width() - 1 {
-            let (dzdx, dzdy) = gradient(dem, row, col);
+            let (dzdx, dzdy) = gradient(dem, spacing, row, col);
             if dzdx.is_nan() || dzdy.is_nan() {
                 continue;
             }
@@ -32,11 +56,15 @@ pub fn hillshade(dem: &Raster, azimuth: f64, altitude: f64) -> Raster {
 
 /// Compute slope in degrees from a DEM raster.
 pub fn slope(dem: &Raster) -> Raster {
+    slope_with_spacing(dem, CellSpacing::square(dem))
+}
+
+pub fn slope_with_spacing(dem: &Raster, spacing: CellSpacing) -> Raster {
     let mut result = Raster::new(dem.width(), dem.height(), dem.cell_size, dem.nodata);
 
     for row in 1..dem.height() - 1 {
         for col in 1..dem.width() - 1 {
-            let (dzdx, dzdy) = gradient(dem, row, col);
+            let (dzdx, dzdy) = gradient(dem, spacing, row, col);
             if dzdx.is_nan() || dzdy.is_nan() {
                 continue;
             }
@@ -49,11 +77,15 @@ pub fn slope(dem: &Raster) -> Raster {
 
 /// Compute aspect in degrees from a DEM raster (0=N, clockwise).
 pub fn aspect(dem: &Raster) -> Raster {
+    aspect_with_spacing(dem, CellSpacing::square(dem))
+}
+
+pub fn aspect_with_spacing(dem: &Raster, spacing: CellSpacing) -> Raster {
     let mut result = Raster::new(dem.width(), dem.height(), dem.cell_size, dem.nodata);
 
     for row in 1..dem.height() - 1 {
         for col in 1..dem.width() - 1 {
-            let (dzdx, dzdy) = gradient(dem, row, col);
+            let (dzdx, dzdy) = gradient(dem, spacing, row, col);
             if dzdx.is_nan() || dzdy.is_nan() {
                 continue;
             }
@@ -71,7 +103,7 @@ pub fn aspect(dem: &Raster) -> Raster {
 }
 
 /// Compute gradient (dz/dx, dz/dy) using Horn's method (3x3 neighbourhood).
-fn gradient(dem: &Raster, row: usize, col: usize) -> (f64, f64) {
+fn gradient(dem: &Raster, spacing: CellSpacing, row: usize, col: usize) -> (f64, f64) {
     let get = |r: usize, c: usize| -> f64 { dem.get(r, c).unwrap_or(dem.nodata) };
 
     let a = get(row - 1, col - 1);
@@ -90,9 +122,8 @@ fn gradient(dem: &Raster, row: usize, col: usize) -> (f64, f64) {
         }
     }
 
-    let cell = dem.cell_size;
-    let dzdx = ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / (8.0 * cell);
-    let dzdy = ((g + 2.0 * h + i) - (a + 2.0 * b + c)) / (8.0 * cell);
+    let dzdx = ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / (8.0 * spacing.x);
+    let dzdy = ((g + 2.0 * h + i) - (a + 2.0 * b + c)) / (8.0 * spacing.y);
     (dzdx, dzdy)
 }
 
@@ -129,6 +160,40 @@ mod tests {
         let s = result.get(2, 2).unwrap();
         // dz/dx = 10/1 = 10 per cell, slope = atan(10) ≈ 84.3°
         assert!((s - 84.289).abs() < 0.1);
+    }
+
+    // rises 0.5 m per metre eastward and 0.25 m per metre southward
+    fn plane_sampled_every(spacing: CellSpacing) -> Raster {
+        let mut data = Vec::with_capacity(25);
+        for row in 0..5 {
+            for col in 0..5 {
+                data.push(0.5 * col as f64 * spacing.x + 0.25 * row as f64 * spacing.y);
+            }
+        }
+        Raster::from_vec(5, 5, data, spacing.x, -9999.0).unwrap()
+    }
+
+    #[test]
+    fn test_slope_and_aspect_with_unequal_spacing() {
+        let spacing = CellSpacing { x: 5.0, y: 10.0 };
+        let dem = plane_sampled_every(spacing);
+        let s = slope_with_spacing(&dem, spacing).get(2, 2).unwrap();
+        let a = aspect_with_spacing(&dem, spacing).get(2, 2).unwrap();
+        // atan(sqrt(0.5^2 + 0.25^2)), facing 0.5 west for every 0.25 north
+        assert!((s - 29.205932).abs() < 1e-6, "slope {s}");
+        assert!((a - 296.565051).abs() < 1e-6, "aspect {a}");
+    }
+
+    #[test]
+    fn test_hillshade_is_the_same_for_one_plane_at_any_spacing() {
+        let shade = |spacing| {
+            hillshade_with_spacing(&plane_sampled_every(spacing), spacing, 315.0, 45.0)
+                .get(2, 2)
+                .unwrap()
+        };
+        let unequal = shade(CellSpacing { x: 5.0, y: 10.0 });
+        let square = shade(CellSpacing { x: 10.0, y: 10.0 });
+        assert!((unequal - square).abs() < 1e-9, "{unequal} vs {square}");
     }
 
     #[test]
