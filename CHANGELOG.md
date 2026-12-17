@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: `hillshade` is brightest on slopes that face the light. The sun altitude's sine and cosine were swapped and the light came from the wrong side, so relief looked inverted and flat ground got brighter as the sun went down.
 - 2026-12-17: terrano-wasm's `hillshade`, `slope` and `aspect` take `cell_size_x` and `cell_size_y` where they took one `cell_size`. A raster in degrees has narrower cells east to west than north to south, so its north to south gradients came out twice too steep at 60 degrees latitude.
 
 ### Added

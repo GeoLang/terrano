@@ -43,11 +43,11 @@ pub fn hillshade_with_spacing(
             }
 
             let slope_rad = (dzdx * dzdx + dzdy * dzdy).sqrt().atan();
-            let aspect_rad = dzdy.atan2(-dzdx);
+            let downhill_azimuth = (-dzdx).atan2(dzdy);
 
             let hs = 255.0
-                * (alt.cos() * slope_rad.cos()
-                    + alt.sin() * slope_rad.sin() * (az - aspect_rad).cos());
+                * (alt.sin() * slope_rad.cos()
+                    + alt.cos() * slope_rad.sin() * (az - downhill_azimuth).cos());
             result.set(row, col, hs.clamp(0.0, 255.0));
         }
     }
@@ -194,6 +194,27 @@ mod tests {
         let unequal = shade(CellSpacing { x: 5.0, y: 10.0 });
         let square = shade(CellSpacing { x: 10.0, y: 10.0 });
         assert!((unequal - square).abs() < 1e-9, "{unequal} vs {square}");
+    }
+
+    #[test]
+    fn test_hillshade_is_the_cosine_of_the_angle_to_the_sun() {
+        let shade = |east_slope: f64, south_slope: f64, altitude: f64| {
+            let data = (0..25)
+                .map(|i| east_slope * (i % 5) as f64 + south_slope * (i / 5) as f64)
+                .collect();
+            let dem = Raster::from_vec(5, 5, data, 1.0, -9999.0).unwrap();
+            hillshade(&dem, 315.0, altitude).get(2, 2).unwrap()
+        };
+        // half of tan(30 degrees) squared on each axis, so the plane slopes 30 degrees along the diagonal
+        let rise = 30f64.to_radians().tan() / 2f64.sqrt();
+        for (shaded, degrees_to_the_sun) in [
+            (shade(rise, rise, 45.0), 15.0),
+            (shade(-rise, -rise, 45.0), 75.0),
+            (shade(0.0, 0.0, 20.0), 70.0),
+        ] {
+            let expected = 255.0 * f64::to_radians(degrees_to_the_sun).cos();
+            assert!((shaded - expected).abs() < 1e-6, "{shaded} vs {expected}");
+        }
     }
 
     #[test]
