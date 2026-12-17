@@ -17,7 +17,7 @@ fn main() {
         origin_y: metadata.origin_y,
         pixel_width: metadata.pixel_width,
         pixel_height: metadata.pixel_height,
-        nodata: Some(bands.bands()[0].nodata),
+        nodata: Some(bands.bands()[0].nodata.into()),
         format: SampleFormat::F32,
         ..CogParams::default()
     };

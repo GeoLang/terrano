@@ -1,7 +1,8 @@
 use crate::{BandedRaster, Error, Raster};
 use geotiff_reader::{
-    GEO_ASCII_PARAMS_TAG, GEO_DOUBLE_PARAMS_TAG, GT_RASTER_TYPE_KEY, GeoKey, GeoKeyDirectory,
-    GeoKeyValue, GeoTiffMetadata, RASTER_PIXEL_IS_AREA, Sample, SampleFormat,
+    Complex, F64Sample, GEO_ASCII_PARAMS_TAG, GEO_DOUBLE_PARAMS_TAG, GT_RASTER_TYPE_KEY, GeoKey,
+    GeoKeyDirectory, GeoKeyValue, GeoTiffMetadata, Nodata, RASTER_PIXEL_IS_AREA, Sample,
+    SampleFormat,
 };
 use std::borrow::Cow;
 use std::io::Write;
@@ -209,7 +210,7 @@ impl<T> SampleGrid<T> {
     }
 }
 
-fn widened<T: Sample>(samples: &SampleGrid<T>, nodata: Option<T>) -> Raster {
+fn widened<T: F64Sample>(samples: &SampleGrid<T>, nodata: Option<T>) -> Raster {
     let data = samples
         .values
         .iter()
@@ -259,35 +260,83 @@ pub enum TypedBand {
     },
     F32(SampleGrid<f32>),
     F64(Raster),
+    I64 {
+        samples: SampleGrid<i64>,
+        nodata: Option<i64>,
+    },
+    U64 {
+        samples: SampleGrid<u64>,
+        nodata: Option<u64>,
+    },
+    CI16 {
+        samples: SampleGrid<Complex<i16>>,
+        nodata: Option<f64>,
+    },
+    CI32 {
+        samples: SampleGrid<Complex<i32>>,
+        nodata: Option<f64>,
+    },
+    CF32 {
+        samples: SampleGrid<Complex<f32>>,
+        nodata: Option<f64>,
+    },
+    CF64 {
+        samples: SampleGrid<Complex<f64>>,
+        nodata: Option<f64>,
+    },
 }
 
 macro_rules! match_band {
-    ($band:expr, $samples:pat, $nodata:pat => $integer:expr, $floats:pat => $float32:expr, $raster:pat => $float64:expr) => {
+    ($band:expr, $samples:pat, $nodata:pat => $with_nodata:expr, $floats:pat => $float32:expr, $raster:pat => $float64:expr) => {
         match $band {
             TypedBand::U8 {
                 samples: $samples,
                 nodata: $nodata,
-            } => $integer,
+            } => $with_nodata,
             TypedBand::I8 {
                 samples: $samples,
                 nodata: $nodata,
-            } => $integer,
+            } => $with_nodata,
             TypedBand::U16 {
                 samples: $samples,
                 nodata: $nodata,
-            } => $integer,
+            } => $with_nodata,
             TypedBand::I16 {
                 samples: $samples,
                 nodata: $nodata,
-            } => $integer,
+            } => $with_nodata,
             TypedBand::U32 {
                 samples: $samples,
                 nodata: $nodata,
-            } => $integer,
+            } => $with_nodata,
             TypedBand::I32 {
                 samples: $samples,
                 nodata: $nodata,
-            } => $integer,
+            } => $with_nodata,
+            TypedBand::I64 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $with_nodata,
+            TypedBand::U64 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $with_nodata,
+            TypedBand::CI16 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $with_nodata,
+            TypedBand::CI32 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $with_nodata,
+            TypedBand::CF32 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $with_nodata,
+            TypedBand::CF64 {
+                samples: $samples,
+                nodata: $nodata,
+            } => $with_nodata,
             TypedBand::F32($floats) => $float32,
             TypedBand::F64($raster) => $float64,
         }
@@ -305,6 +354,12 @@ impl TypedBand {
             TypedBand::I32 { .. } => SampleFormat::I32,
             TypedBand::F32(_) => SampleFormat::F32,
             TypedBand::F64(_) => SampleFormat::F64,
+            TypedBand::I64 { .. } => SampleFormat::I64,
+            TypedBand::U64 { .. } => SampleFormat::U64,
+            TypedBand::CI16 { .. } => SampleFormat::CI16,
+            TypedBand::CI32 { .. } => SampleFormat::CI32,
+            TypedBand::CF32 { .. } => SampleFormat::CF32,
+            TypedBand::CF64 { .. } => SampleFormat::CF64,
         }
     }
 
@@ -320,28 +375,42 @@ impl TypedBand {
         match_band!(self, samples, _ => samples.cell_size, floats => floats.cell_size, raster => raster.cell_size)
     }
 
-    pub fn integer_nodata(&self) -> Option<f64> {
-        match_band!(self, _, nodata => nodata.map(Sample::to_f64), _ => None, _ => None)
+    pub fn declared_nodata(&self) -> Option<Nodata> {
+        match_band!(self, _, nodata => nodata.map(Nodata::from), _ => None, _ => None)
     }
 
     pub fn is_absent(&self, index: usize) -> bool {
         match_band!(
             self,
             samples,
-            nodata => *nodata == Some(samples.values[index]),
+            nodata => nodata.is_some_and(|nodata| samples.values[index].is_nodata(nodata)),
             floats => floats.values[index].is_nan(),
             raster => raster.is_nodata(raster.data()[index])
         )
     }
 
-    pub fn to_raster(&self) -> Cow<'_, Raster> {
-        match_band!(
-            self,
-            samples,
-            nodata => Cow::Owned(widened(samples, *nodata)),
-            floats => Cow::Owned(widened(floats, None)),
-            raster => Cow::Borrowed(raster)
-        )
+    pub fn to_raster(&self) -> Result<Cow<'_, Raster>, Error> {
+        Ok(match self {
+            TypedBand::U8 { samples, nodata } => Cow::Owned(widened(samples, *nodata)),
+            TypedBand::I8 { samples, nodata } => Cow::Owned(widened(samples, *nodata)),
+            TypedBand::U16 { samples, nodata } => Cow::Owned(widened(samples, *nodata)),
+            TypedBand::I16 { samples, nodata } => Cow::Owned(widened(samples, *nodata)),
+            TypedBand::U32 { samples, nodata } => Cow::Owned(widened(samples, *nodata)),
+            TypedBand::I32 { samples, nodata } => Cow::Owned(widened(samples, *nodata)),
+            TypedBand::F32(samples) => Cow::Owned(widened(samples, None)),
+            TypedBand::F64(raster) => Cow::Borrowed(raster),
+            TypedBand::I64 { .. }
+            | TypedBand::U64 { .. }
+            | TypedBand::CI16 { .. }
+            | TypedBand::CI32 { .. }
+            | TypedBand::CF32 { .. }
+            | TypedBand::CF64 { .. } => {
+                return Err(Error::InvalidInput(format!(
+                    "{} samples do not fit the f64 cells of a raster",
+                    self.format().name()
+                )));
+            }
+        })
     }
 
     #[cfg(test)]
@@ -555,7 +624,7 @@ pub fn write_geotiff_bands<W: Write>(
         for col in 0..raster.width() {
             for band in raster.bands() {
                 let val = band.get(row, col).unwrap_or(band.nodata);
-                format.encode(val, &mut buf);
+                format.encode(val, &mut buf)?;
             }
         }
     }
@@ -925,7 +994,10 @@ mod tests {
 
     #[test]
     fn test_geotiff_bands_roundtrip_every_format() {
-        for format in SampleFormat::ALL {
+        for format in SampleFormat::ALL
+            .into_iter()
+            .filter(|format| format.fits_f64())
+        {
             // inside every format's range, and exact in f32
             let values = vec![0.0, 12.0, 100.0, 5.0, 64.0, 1.0];
             let raster = BandedRaster::new(vec![band_of(values.clone())]).unwrap();
@@ -1222,7 +1294,7 @@ mod tests {
             samples: SampleGrid::new(2, 2, 10.0, vec![-5, 7, -32768, 0]).unwrap(),
             nodata: Some(-32768),
         };
-        let raster = band.to_raster();
+        let raster = band.to_raster().unwrap();
         assert!(matches!(raster, Cow::Owned(_)));
         assert_eq!(&raster.data()[..2], &[-5.0, 7.0]);
         assert!(raster.data()[2].is_nan());
@@ -1230,22 +1302,22 @@ mod tests {
         assert_eq!(raster.cell_size, 10.0);
         assert!(band.is_absent(2));
         assert!(!band.is_absent(3));
-        assert_eq!(band.integer_nodata(), Some(-32768.0));
+        assert_eq!(band.declared_nodata(), Some(Nodata::F64(-32768.0)));
 
         let unmarked = TypedBand::U8 {
             samples: SampleGrid::new(1, 1, 1.0, vec![0]).unwrap(),
             nodata: None,
         };
         assert!(!unmarked.is_absent(0));
-        assert_eq!(unmarked.to_raster().data(), &[0.0]);
+        assert_eq!(unmarked.to_raster().unwrap().data(), &[0.0]);
 
         let floats = TypedBand::F32(SampleGrid::new(2, 1, 1.0, vec![1.25, f32::NAN]).unwrap());
-        assert_eq!(floats.to_raster().data()[0], 1.25);
+        assert_eq!(floats.to_raster().unwrap().data()[0], 1.25);
         assert!(floats.is_absent(1));
 
         let wide = Raster::from_vec(2, 1, vec![1.5, f64::NAN], 1.0, f64::NAN).unwrap();
         let band = TypedBand::F64(wide);
-        assert!(matches!(band.to_raster(), Cow::Borrowed(_)));
+        assert!(matches!(band.to_raster().unwrap(), Cow::Borrowed(_)));
         assert!(band.is_absent(1));
         assert_eq!(band.format(), SampleFormat::F64);
 

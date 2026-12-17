@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - 2026-12-17: `slope_with_spacing`, `aspect_with_spacing` and `hillshade_with_spacing` take a `CellSpacing { x, y }`. `slope`, `aspect` and `hillshade` use the raster's cell size for both.
+- 2026-12-17: `TypedBand` has `I64`, `U64`, `CI16`, `CI32`, `CF32` and `CF64`, which `CogReader::read_window_typed` and `read_window_masked` return and `typed_tile_bytes` writes, sample for sample. `write_cog`, which takes f64 cells, refuses these formats. geolang-geotiff-reader is at 0.3.0.
 - 2026-12-13: `CogReader::rpc_coefficients` returns geolang-geotiff-reader's `RpcCoefficients` from the GeoTIFF RPCCoefficientTag, and `RpcCoefficients` is re-exported. geolang-geotiff-reader is at 0.2.4.
 - 2026-12-11: `CogReader::with_overview_file` and `CogReader::with_mask_file` pass a GDAL `.ovr` or `.msk` to geolang-geotiff-reader's. geolang-geotiff-reader is at 0.2.3.
 - 2026-12-11: `CogReader::with_geotransform` passes a geotransform to geolang-geotiff-reader's. geolang-geotiff-reader is at 0.2.2, which also reads LERC and CCITT blocks.
@@ -21,6 +22,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-17: `TypedBand::to_raster` returns a `Result` and fails for 64 bit integer and complex bands, which do not fit f64 cells. `TypedBand::integer_nodata` is `declared_nodata`. It and `CogParams::nodata` are a `Nodata`, which is exact for 64 bit integers, and `From<f64>` makes one.
+- 2026-12-17: the horizontal predictor on cf64 samples is refused, as libtiff refuses it.
 - 2026-12-17: the COG writer adds no GTRasterTypeGeoKey to empty `geo_keys`. GDAL read such a file as one with an unnamed LOCAL_CS.
 - 2026-12-11: rust-version is 1.92, which geolang-geotiff-reader needs for its CCITT decoder.
 - 2026-12-11: `write_cog_encoded_tiles` takes `EncodedTile { image, mask }` items, where it took encoded bytes.

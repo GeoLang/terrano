@@ -26,7 +26,7 @@ fn main() {
     let single = CogParams {
         overview_levels: 3,
         compression: Compression::Deflate,
-        nodata: Some(-9999.0),
+        nodata: Some((-9999.0).into()),
         format: SampleFormat::F32,
         ..CogParams::default()
     };

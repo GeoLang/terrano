@@ -23,8 +23,8 @@ use crate::banded::BandedRaster;
 use crate::geotiff::{GeoKeyTags, SampleGrid, TypedBand, declaring_pixel_is_area, geo_key_tags};
 use crate::raster::Raster;
 use geotiff_reader::{
-    CogLevel, GeoKeyDirectory, GeoTiffMetadata, Georeferencing, RpcCoefficients, Sample,
-    SampleFormat, TypedSamples, check_nodata,
+    CogLevel, Complex, F64Sample, GeoKeyDirectory, GeoTiffMetadata, Georeferencing, Nodata,
+    RpcCoefficients, Sample, SampleFormat, TypedSamples, check_nodata, sample_nodata,
 };
 use std::io::{Seek, SeekFrom, Write};
 
@@ -97,7 +97,7 @@ pub struct CogParams {
     /// integer file declares no absent value at all, so a NaN sample is an
     /// error rather than a silent zero, and only the padding past the image
     /// edge is filled with zero.
-    pub nodata: Option<f64>,
+    pub nodata: Option<Nodata>,
     /// Sample type of the tiles, [`SampleFormat::F64`] by default.
     ///
     /// The integer formats round to the nearest whole number and clamp to
@@ -123,7 +123,7 @@ impl Default for CogParams {
             compression: Compression::None,
             predictor: Predictor::None,
             striped: false,
-            nodata: Some(f64::NAN),
+            nodata: Some(Nodata::F64(f64::NAN)),
             format: SampleFormat::F64,
             palette: None,
             mask: false,
@@ -583,7 +583,7 @@ fn ifd_layouts(
     params: &CogParams,
     geo_tags: &GeoKeyTags,
 ) -> Vec<IfdLayout> {
-    let nodata = params.nodata.map(nodata_text);
+    let nodata = params.nodata.map(|nodata| nodata.to_string());
     sizes
         .iter()
         .enumerate()
@@ -808,7 +808,14 @@ fn check_blocks(width: usize, params: &CogParams) -> Result<(), Error> {
             "a predictor only applies to compressed blocks".into(),
         ));
     }
-    if params.predictor == Predictor::FloatingPoint && params.format.integer_range().is_some() {
+    // libtiff PredictorSetup takes horizontal differencing on samples of up to 64 bits
+    if params.predictor == Predictor::Horizontal && params.format.bits() > 64 {
+        return Err(Error::InvalidInput(format!(
+            "the horizontal predictor takes samples of 8 to 64 bits, not {}",
+            params.format.name()
+        )));
+    }
+    if params.predictor == Predictor::FloatingPoint && !params.format.is_float() {
         return Err(Error::InvalidInput(format!(
             "the floating point predictor takes f32 or f64 samples, not {}",
             params.format.name()
@@ -844,9 +851,30 @@ fn check_palette(params: &CogParams, samples: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn absent_value(format: SampleFormat, nodata: Option<f64>) -> f64 {
-    let integer = format.integer_range().is_some();
-    nodata.unwrap_or(if integer { 0.0 } else { f64::NAN })
+fn absent_bytes<T: Sample>(nodata: Option<Nodata>) -> Result<Vec<u8>, Error> {
+    let absent = sample_nodata::<T>(nodata)?.map_or(T::ABSENT_WITHOUT_NODATA, T::of_nodata);
+    let mut bytes = Vec::new();
+    absent.push_le(&mut bytes);
+    Ok(bytes)
+}
+
+fn absent_sample(format: SampleFormat, nodata: Option<Nodata>) -> Result<Vec<u8>, Error> {
+    match format {
+        SampleFormat::U8 => absent_bytes::<u8>(nodata),
+        SampleFormat::I8 => absent_bytes::<i8>(nodata),
+        SampleFormat::U16 => absent_bytes::<u16>(nodata),
+        SampleFormat::I16 => absent_bytes::<i16>(nodata),
+        SampleFormat::U32 => absent_bytes::<u32>(nodata),
+        SampleFormat::I32 => absent_bytes::<i32>(nodata),
+        SampleFormat::F32 => absent_bytes::<f32>(nodata),
+        SampleFormat::F64 => absent_bytes::<f64>(nodata),
+        SampleFormat::I64 => absent_bytes::<i64>(nodata),
+        SampleFormat::U64 => absent_bytes::<u64>(nodata),
+        SampleFormat::CI16 => absent_bytes::<Complex<i16>>(nodata),
+        SampleFormat::CI32 => absent_bytes::<Complex<i32>>(nodata),
+        SampleFormat::CF32 => absent_bytes::<Complex<f32>>(nodata),
+        SampleFormat::CF64 => absent_bytes::<Complex<f64>>(nodata),
+    }
 }
 
 pub fn typed_tile_bytes(
@@ -859,7 +887,6 @@ pub fn typed_tile_bytes(
         .first()
         .ok_or_else(|| Error::InvalidInput("a tile needs at least one band".into()))?;
     let (width, height) = (first.width(), first.height());
-    let integer = params.format.integer_range().is_some();
     for band in bands {
         if band.format() != params.format {
             return Err(Error::InvalidInput(format!(
@@ -875,18 +902,15 @@ pub fn typed_tile_bytes(
                 band.height()
             )));
         }
-        if integer && band.integer_nodata() != params.nodata {
+        if !params.format.is_float() && band.declared_nodata() != params.nodata {
             return Err(Error::InvalidInput(format!(
                 "band nodata {:?} differs from CogParams::nodata {:?}",
-                band.integer_nodata(),
+                band.declared_nodata(),
                 params.nodata
             )));
         }
     }
-    let mut absent = Vec::new();
-    params
-        .format
-        .encode(absent_value(params.format, params.nodata), &mut absent);
+    let absent = absent_sample(params.format, params.nodata)?;
     let (tile_width, tile_height) = (params.tile_width as usize, params.tile_height as usize);
     let rows = block_rows(params, height, tile_row);
     let pixel_bytes = absent.len() * bands.len();
@@ -900,7 +924,6 @@ pub fn typed_tile_bytes(
             let start = (tile_row * tile_height + y) * width + first_col;
             let samples = start..start + columns;
             let out = &mut tile[y * tile_width * pixel_bytes..][..columns * pixel_bytes];
-            // integer bands have the tile's absent value as their nodata, so their samples go in unchanged
             match band {
                 TypedBand::U8 { samples: grid, .. } => {
                     interleave(&grid.values()[samples], out, pixel_bytes, offset)
@@ -918,6 +941,24 @@ pub fn typed_tile_bytes(
                     interleave(&grid.values()[samples], out, pixel_bytes, offset)
                 }
                 TypedBand::I32 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::I64 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::U64 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::CI16 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::CI32 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::CF32 { samples: grid, .. } => {
+                    interleave(&grid.values()[samples], out, pixel_bytes, offset)
+                }
+                TypedBand::CF64 { samples: grid, .. } => {
                     interleave(&grid.values()[samples], out, pixel_bytes, offset)
                 }
                 TypedBand::F32(grid) => {
@@ -958,7 +999,17 @@ macro_rules! impl_little_endian {
     )*};
 }
 
-impl_little_endian!(u8, i8, u16, i16, u32, i32, f32, f64);
+impl_little_endian!(u8, i8, u16, i16, u32, i32, f32, f64, i64, u64);
+
+impl<T: LittleEndian> LittleEndian for Complex<T> {
+    const BYTES: usize = 2 * T::BYTES;
+
+    fn write_le(self, out: &mut [u8]) {
+        let (real, imaginary) = out.split_at_mut(T::BYTES);
+        self.real.write_le(real);
+        self.imaginary.write_le(imaginary);
+    }
+}
 
 fn interleave<T: LittleEndian>(values: &[T], out: &mut [u8], pixel_bytes: usize, offset: usize) {
     for (pixel, &value) in out.chunks_exact_mut(pixel_bytes).zip(values) {
@@ -990,7 +1041,8 @@ fn bands_to_tiles(
     let (tile_w, tile_h) = (params.tile_width as usize, params.tile_height as usize);
     let (format, nodata) = (params.format, params.nodata);
     let integer = format.integer_range().is_some();
-    let padding = absent_value(format, nodata);
+    let padding = absent_sample(format, nodata)?;
+    let declared = nodata.and_then(Nodata::f64);
     let tiles_across = width.div_ceil(tile_w);
     let tiles_down = height.div_ceil(tile_h);
     let mut tiles = Vec::with_capacity(tiles_across * tiles_down);
@@ -1006,13 +1058,13 @@ fn bands_to_tiles(
                     let src_x = tc * tile_w + tx;
                     let inside = src_x < width && src_y < height;
                     for plane in planes {
-                        let mut val = if inside {
-                            plane[src_y * width + src_x]
-                        } else {
-                            padding
-                        };
+                        if !inside {
+                            tile_data.extend_from_slice(&padding);
+                            continue;
+                        }
+                        let mut val = plane[src_y * width + src_x];
                         if val.is_nan() {
-                            match nodata {
+                            match declared {
                                 Some(declared) => val = declared,
                                 None if integer => {
                                     return Err(Error::InvalidInput(
@@ -1024,7 +1076,7 @@ fn bands_to_tiles(
                                 None => {}
                             }
                         }
-                        format.encode(val, &mut tile_data);
+                        format.encode(val, &mut tile_data)?;
                     }
                 }
             }
@@ -1048,21 +1100,6 @@ const INLINE_BYTES: usize = 4;
 /// more no longer fit in the entry value field
 fn sample_array_bytes(samples: usize) -> usize {
     if samples > 2 { samples * 4 } else { 0 }
-}
-
-/// GDAL_NODATA is ascii, and GDAL spells a non-finite value in lowercase
-fn nodata_text(value: f64) -> String {
-    if value.is_nan() {
-        "nan".into()
-    } else if value.is_infinite() {
-        if value > 0.0 {
-            "inf".into()
-        } else {
-            "-inf".into()
-        }
-    } else {
-        format!("{value}")
-    }
 }
 
 struct IfdLayout {
@@ -1388,8 +1425,8 @@ pub struct CogReader<R: RangeRead> {
     reader: geotiff_reader::CogReader<Transport<R>>,
 }
 
-fn blank_declared_nodata<T: Sample>(values: &mut [T], nodata: Option<f64>, nan: T) {
-    let Some(nodata) = nodata else {
+fn blank_declared_nodata<T: F64Sample>(values: &mut [T], nodata: Option<Nodata>, nan: T) {
+    let Some(nodata) = nodata.and_then(Nodata::f64) else {
         return;
     };
     for value in values {
@@ -1405,7 +1442,7 @@ fn typed_band(
     width: usize,
     height: usize,
     cell_size: f64,
-    nodata: Option<f64>,
+    nodata: Option<Nodata>,
 ) -> Result<TypedBand, Error> {
     Ok(match samples {
         TypedSamples::U8 { values, nodata } => TypedBand::U8 {
@@ -1429,6 +1466,30 @@ fn typed_band(
             nodata,
         },
         TypedSamples::I32 { values, nodata } => TypedBand::I32 {
+            samples: SampleGrid::new(width, height, cell_size, values)?,
+            nodata,
+        },
+        TypedSamples::I64 { values, nodata } => TypedBand::I64 {
+            samples: SampleGrid::new(width, height, cell_size, values)?,
+            nodata,
+        },
+        TypedSamples::U64 { values, nodata } => TypedBand::U64 {
+            samples: SampleGrid::new(width, height, cell_size, values)?,
+            nodata,
+        },
+        TypedSamples::CI16 { values, nodata } => TypedBand::CI16 {
+            samples: SampleGrid::new(width, height, cell_size, values)?,
+            nodata,
+        },
+        TypedSamples::CI32 { values, nodata } => TypedBand::CI32 {
+            samples: SampleGrid::new(width, height, cell_size, values)?,
+            nodata,
+        },
+        TypedSamples::CF32 { values, nodata } => TypedBand::CF32 {
+            samples: SampleGrid::new(width, height, cell_size, values)?,
+            nodata,
+        },
+        TypedSamples::CF64 { values, nodata } => TypedBand::CF64 {
             samples: SampleGrid::new(width, height, cell_size, values)?,
             nodata,
         },
@@ -1739,7 +1800,7 @@ mod tests {
             tile_height: 16,
             overview_levels: 2,
             compression: Compression::Deflate,
-            nodata: Some(0.0),
+            nodata: Some(Nodata::F64(0.0)),
             format: SampleFormat::U16,
             geo_keys: crate::geotiff::user_defined_lcc_keys(),
             ..CogParams::default()
@@ -2377,7 +2438,7 @@ mod tests {
             tile_height: 16,
             overview_levels: 1,
             geo_keys: GeoKeyDirectory::geographic(4326),
-            nodata,
+            nodata: nodata.map(Nodata::F64),
             ..CogParams::default()
         };
         let mut buf = io::Cursor::new(Vec::new());
@@ -2453,6 +2514,7 @@ mod tests {
     }
 
     fn write_cog_as(raster: &Raster, format: SampleFormat, nodata: Option<f64>) -> Vec<u8> {
+        let nodata = nodata.map(Nodata::F64);
         let params = CogParams {
             tile_width: 16,
             tile_height: 16,
@@ -2479,13 +2541,18 @@ mod tests {
     /// the top of an integer format's range, NaN for a float one: outside
     /// the values [`integer_raster`] produces, so nothing collides with it
     fn spare_nodata(format: SampleFormat) -> f64 {
-        format.integer_range().map_or(f64::NAN, |(_, high)| high)
+        format
+            .integer_range()
+            .map_or(f64::NAN, |range| *range.end() as f64)
     }
 
     #[test]
     fn every_format_declares_its_bits_and_sample_format() {
         let raster = integer_raster(40, 40, 0.0, 100.0);
-        for format in SampleFormat::ALL {
+        for format in SampleFormat::ALL
+            .into_iter()
+            .filter(|format| format.fits_f64())
+        {
             let bytes = write_cog_as(&raster, format, Some(spare_nodata(format)));
             for (level, ifd) in ifd_chain(&bytes).iter().enumerate() {
                 assert_eq!(
@@ -2509,7 +2576,10 @@ mod tests {
         let raster = integer_raster(64, 64, 0.0, 100.0);
         let wide = write_cog_as(&raster, SampleFormat::F64, Some(f64::NAN));
 
-        for format in SampleFormat::ALL {
+        for format in SampleFormat::ALL
+            .into_iter()
+            .filter(|format| format.fits_f64())
+        {
             if format == SampleFormat::F64 {
                 continue;
             }
@@ -2602,7 +2672,7 @@ mod tests {
         for bad in [f64::NAN, -1.0, 300.0, 12.5] {
             let params = CogParams {
                 format: SampleFormat::U8,
-                nodata: Some(bad),
+                nodata: Some(Nodata::F64(bad)),
                 ..CogParams::default()
             };
             let mut buf = io::Cursor::new(Vec::new());
@@ -2616,7 +2686,7 @@ mod tests {
         // with its own tag
         let params = CogParams {
             format: SampleFormat::F32,
-            nodata: Some(0.1),
+            nodata: Some(Nodata::F64(0.1)),
             ..CogParams::default()
         };
         let mut buf = io::Cursor::new(Vec::new());
@@ -2729,7 +2799,7 @@ mod tests {
             overview_levels: 1,
             geo_keys: GeoKeyDirectory::geographic(4326),
             compression: Compression::Deflate,
-            nodata: Some(-9999.0),
+            nodata: Some(Nodata::F64(-9999.0)),
             ..CogParams::default()
         };
         let mut buf = io::Cursor::new(Vec::new());
@@ -2762,20 +2832,23 @@ mod tests {
     fn integer_band<T: Sample>(
         (width, height): (usize, usize),
         seed: u64,
-        nodata: Option<f64>,
-        band: impl Fn(SampleGrid<T>, Option<T>) -> TypedBand,
+        nodata: Option<Nodata>,
+        band: impl Fn(SampleGrid<T>, Option<T::Nodata>) -> TypedBand,
     ) -> TypedBand {
-        let nodata = nodata.map(T::from_f64);
+        let nodata = nodata.and_then(T::nodata);
         let values = (0..width * height)
             .map(|index| match nodata {
-                Some(sentinel) if index % 7 == 3 => sentinel,
-                _ => T::from_le_slice(&splitmix(seed, index)),
+                Some(sentinel) if index % 7 == 3 => T::of_nodata(sentinel),
+                _ => {
+                    let halves = [splitmix(seed, index), splitmix(seed + 1000, index)];
+                    T::from_le_slice(&halves.concat())
+                }
             })
             .collect();
         band(SampleGrid::new(width, height, 1.0, values).unwrap(), nodata)
     }
 
-    fn float_values<T: Sample>(count: usize, seed: u64, nan: T) -> Vec<T> {
+    fn float_values<T: F64Sample>(count: usize, seed: u64, nan: T) -> Vec<T> {
         (0..count)
             .map(|index| {
                 let value = T::from_le_slice(&splitmix(seed, index));
@@ -2794,7 +2867,7 @@ mod tests {
         format: SampleFormat,
         (width, height): (usize, usize),
         seed: u64,
-        nodata: Option<f64>,
+        nodata: Option<Nodata>,
     ) -> TypedBand {
         let size = (width, height);
         match format {
@@ -2818,6 +2891,24 @@ mod tests {
             SampleFormat::I32 => integer_band(size, seed, nodata, |samples, nodata| {
                 TypedBand::I32 { samples, nodata }
             }),
+            SampleFormat::I64 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::I64 { samples, nodata }
+            }),
+            SampleFormat::U64 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::U64 { samples, nodata }
+            }),
+            SampleFormat::CI16 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::CI16 { samples, nodata }
+            }),
+            SampleFormat::CI32 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::CI32 { samples, nodata }
+            }),
+            SampleFormat::CF32 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::CF32 { samples, nodata }
+            }),
+            SampleFormat::CF64 => integer_band(size, seed, nodata, |samples, nodata| {
+                TypedBand::CF64 { samples, nodata }
+            }),
             SampleFormat::F32 => TypedBand::F32(
                 SampleGrid::new(
                     width,
@@ -2840,8 +2931,11 @@ mod tests {
         }
     }
 
-    fn declared_nodata(format: SampleFormat, declared: bool) -> Option<f64> {
-        declared.then(|| format.integer_range().map_or(-9999.0, |(_, high)| high))
+    fn declared_nodata(format: SampleFormat, declared: bool) -> Option<Nodata> {
+        declared.then(|| match format.integer_range() {
+            Some(range) => Nodata::parse(format, &range.end().to_string()).unwrap(),
+            None => Nodata::F64(-9999.0),
+        })
     }
 
     fn assert_same_samples(got: &TypedBand, want: &TypedBand, what: &str) {
@@ -2852,11 +2946,11 @@ mod tests {
             "{what}: size"
         );
         assert_eq!(
-            got.integer_nodata(),
-            want.integer_nodata(),
+            got.declared_nodata(),
+            want.declared_nodata(),
             "{what}: nodata"
         );
-        let float = want.format().integer_range().is_none();
+        let float = want.format().is_float();
         for index in 0..want.width() * want.height() {
             if float && want.is_absent(index) {
                 assert!(
@@ -2876,12 +2970,15 @@ mod tests {
         let mut encodings = vec![
             (Compression::None, Predictor::None),
             (Compression::Deflate, Predictor::None),
-            (Compression::Deflate, Predictor::Horizontal),
             (Compression::Lzw, Predictor::None),
-            (Compression::Lzw, Predictor::Horizontal),
-            (Compression::Zstd, Predictor::Horizontal),
+            (Compression::Zstd, Predictor::None),
         ];
-        if format.integer_range().is_none() {
+        if format.bits() <= 64 {
+            encodings.push((Compression::Deflate, Predictor::Horizontal));
+            encodings.push((Compression::Lzw, Predictor::Horizontal));
+            encodings.push((Compression::Zstd, Predictor::Horizontal));
+        }
+        if format.is_float() {
             encodings.push((Compression::Lzw, Predictor::FloatingPoint));
             encodings.push((Compression::Zstd, Predictor::FloatingPoint));
         }
@@ -3082,7 +3179,7 @@ mod tests {
                 let read = reader.read_window_masked(level, 0, 0, cols, rows).unwrap();
                 assert_eq!(&read.valid, valid, "{what} level {level}");
                 for (band, (got, want)) in read.bands.iter().zip(bands).enumerate() {
-                    let (got, want) = (got.to_raster(), want.to_raster());
+                    let (got, want) = (got.to_raster().unwrap(), want.to_raster().unwrap());
                     for index in (0..cols * rows).filter(|&index| valid[index]) {
                         assert_eq!(
                             got.data()[index],
@@ -3181,10 +3278,10 @@ mod tests {
                 assert_eq!(read[0].format(), format, "{what}");
                 let integer = format.integer_range().is_some();
                 if integer {
-                    assert_eq!(read[0].integer_nodata(), params.nodata, "{what}");
+                    assert_eq!(read[0].declared_nodata(), params.nodata, "{what}");
                 }
-                let got = read[0].to_raster();
-                let want = band.to_raster();
+                let got = read[0].to_raster().unwrap();
+                let want = band.to_raster().unwrap();
                 // integer sentinels widen to NaN, so NaN here means the sentinel was read
                 let outside = if integer && !declared { 0.0 } else { f64::NAN };
                 let empty_tile = if declared { f64::NAN } else { 0.0 };
@@ -3210,12 +3307,12 @@ mod tests {
 
     #[test]
     fn typed_tile_bytes_refuses_bands_that_disagree_with_the_params() {
-        let band = pattern_band(SampleFormat::U8, (8, 8), 1, Some(255.0));
+        let band = pattern_band(SampleFormat::U8, (8, 8), 1, Some(Nodata::F64(255.0)));
         let params = CogParams {
             tile_width: 8,
             tile_height: 8,
             format: SampleFormat::U8,
-            nodata: Some(0.0),
+            nodata: Some(Nodata::F64(0.0)),
             ..CogParams::default()
         };
         let err = typed_tile_bytes(std::slice::from_ref(&band), 0, 0, &params)
@@ -3225,7 +3322,7 @@ mod tests {
 
         let params = CogParams {
             format: SampleFormat::U16,
-            nodata: Some(255.0),
+            nodata: Some(Nodata::F64(255.0)),
             ..params
         };
         let err = typed_tile_bytes(std::slice::from_ref(&band), 0, 0, &params)

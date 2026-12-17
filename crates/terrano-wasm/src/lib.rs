@@ -433,13 +433,21 @@ pub fn write_cog_bands(
     deflate: bool,
     sample_format: &str,
 ) -> Result<Vec<u8>, JsError> {
-    let format = SampleFormat::from_name(sample_format).ok_or_else(|| {
-        let names: Vec<&str> = SampleFormat::ALL.iter().map(|f| f.name()).collect();
-        JsError::new(&format!(
-            "unknown sample format {sample_format}, expected one of {}",
-            names.join(", ")
-        ))
-    })?;
+    let mut fitting_formats = SampleFormat::ALL
+        .into_iter()
+        .filter(|format| format.fits_f64());
+    let names: Vec<&str> = fitting_formats
+        .clone()
+        .map(|format| format.name())
+        .collect();
+    let format = fitting_formats
+        .find(|format| format.name() == sample_format)
+        .ok_or_else(|| {
+            JsError::new(&format!(
+                "unknown sample format {sample_format}, expected one of {}",
+                names.join(", ")
+            ))
+        })?;
     if band_count == 0 {
         return Err(JsError::new("a cog needs at least one band"));
     }
@@ -470,7 +478,7 @@ pub fn write_cog_bands(
         },
         predictor: Predictor::None,
         striped: false,
-        nodata: Some(nodata),
+        nodata: Some(nodata.into()),
         format,
         palette: None,
         mask: false,

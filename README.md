@@ -77,10 +77,14 @@ use terrano_core::{CogParams, SampleFormat, write_cog};
 
 let params = CogParams {
     format: SampleFormat::U8,
-    nodata: Some(255.0),
+    nodata: Some(255.0.into()),
     ..CogParams::default()
 };
 ```
+
+`I64`, `U64`, `CI16`, `CI32`, `CF32` and `CF64` samples do not fit an f64. They are
+written from a `TypedBand` through `typed_tile_bytes` and `write_cog_tiles`, and
+`write_cog` refuses them.
 
 A `Raster` holds f64, so `write_cog` and `write_cog_bands` convert to a
 narrower format on the way out. Values round to the nearest whole number and clamp to
@@ -104,8 +108,10 @@ nodata value, which turns a cell of real data into an absent one in that
 overview level. Pick a nodata at the edge of the range, not in the middle of
 the data.
 
-A `TypedBand` holds one band in its own sample format: u8 through i32 with an
-optional sentinel, f32 with NaN as absent, or an f64 `Raster`.
+A `TypedBand` holds one band in its own sample format: an integer format with an
+optional sentinel, f32 with NaN as absent, an f64 `Raster`, or a complex format
+whose optional nodata is compared with the real part. `to_raster` widens a band to
+f64 and fails for 64 bit integers and complex samples.
 `CogReader::read_window_typed` returns one per band without widening.
 Integer pixels outside the image, in tiles with no bytes and under a
 transparency mask hold the sentinel, or 0 when the file declares no nodata,

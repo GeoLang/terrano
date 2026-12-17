@@ -646,7 +646,7 @@ fn test_cog_levels_report_the_nodata_and_compression_terrano_wrote() {
         overview_levels: 1,
         compression: Compression::Deflate,
         format: SampleFormat::U16,
-        nodata: Some(65535.0),
+        nodata: Some(65535.0.into()),
         ..CogParams::default()
     };
     let mut bytes = Vec::new();
@@ -657,5 +657,5 @@ fn test_cog_levels_report_the_nodata_and_compression_terrano_wrote() {
     // tiff compression 8 is deflate, predictor 1 is none
     assert_eq!(base.compression(), 8);
     assert_eq!(base.predictor(), 1);
-    assert_eq!(base.nodata(), Some(65535.0));
+    assert_eq!(base.nodata(), Some(65535.0.into()));
 }
