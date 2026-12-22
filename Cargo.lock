@@ -402,9 +402,9 @@ checksum = "1d758ba1b47b00caf47f24925c0074ecb20d6dfcffe7f6d53395c0465674841a"
 
 [[package]]
 name = "geolang-geotiff-reader"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de9fec3f9a39965c7846bad7cfd4c3a85369efbbcc0bc956af7d2c3c511b7c28"
+checksum = "678fa71b24dd89e6704e652cdff2623e1185282f90115a2094ca5e6502cdf478"
 dependencies = [
  "flate2",
  "hayro-ccitt",
@@ -414,7 +414,7 @@ dependencies = [
  "ruzstd",
  "thiserror 2.0.21",
  "turbojpeg",
- "weezl 0.1.12",
+ "weezl",
  "zune-jpeg",
 ]
 
@@ -831,7 +831,7 @@ dependencies = [
  "geolang-geotiff-reader",
  "ruzstd",
  "thiserror 2.0.21",
- "weezl 0.2.1",
+ "weezl",
 ]
 
 [[package]]
@@ -1002,12 +1002,6 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "weezl"
-version = "0.1.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "weezl"
