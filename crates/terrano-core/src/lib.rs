@@ -7,6 +7,7 @@ mod algebra;
 mod banded;
 mod cog;
 mod contour;
+mod despeckle;
 mod error;
 mod focal;
 mod geotiff;
@@ -29,6 +30,7 @@ pub use cog::{
     typed_tile_bytes, write_cog, write_cog_bands, write_cog_encoded_tiles, write_cog_tiles,
 };
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
+pub use despeckle::{DespeckleFilter, despeckle};
 pub use error::Error;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
 pub use geotiff::{

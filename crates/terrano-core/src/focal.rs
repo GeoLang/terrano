@@ -44,17 +44,7 @@ pub fn focal_stats(raster: &Raster, radius: usize, shape: Neighborhood, stat: Fo
                 continue;
             }
             sample.clear();
-            for &(dr, dc) in &offsets {
-                let r = row as isize + dr;
-                let c = col as isize + dc;
-                if r < 0 || c < 0 || r >= h as isize || c >= w as isize {
-                    continue;
-                }
-                let v = raster.get(r as usize, c as usize).unwrap();
-                if !raster.is_nodata(v) {
-                    sample.push(v);
-                }
-            }
+            sample.extend(window_cells(raster, &offsets, row, col).map(|(_, value)| value));
             if !sample.is_empty() {
                 result.set(row, col, summarize(&mut sample, stat));
             }
@@ -63,7 +53,19 @@ pub fn focal_stats(raster: &Raster, radius: usize, shape: Neighborhood, stat: Fo
     result
 }
 
-fn window_offsets(radius: usize, shape: Neighborhood) -> Vec<(isize, isize)> {
+pub(crate) fn window_cells<'a>(
+    raster: &'a Raster,
+    offsets: &'a [(isize, isize)],
+    row: usize,
+    col: usize,
+) -> impl Iterator<Item = ((isize, isize), f64)> + 'a {
+    offsets.iter().filter_map(move |&(rows, cols)| {
+        let value = raster.get(row.checked_add_signed(rows)?, col.checked_add_signed(cols)?)?;
+        (!raster.is_nodata(value)).then_some(((rows, cols), value))
+    })
+}
+
+pub(crate) fn window_offsets(radius: usize, shape: Neighborhood) -> Vec<(isize, isize)> {
     let r = radius as isize;
     let mut offsets = Vec::new();
     for dr in -r..=r {

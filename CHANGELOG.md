@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-22: `despeckle(raster, radius, filter)` filters radar speckle in linear power with `DespeckleFilter::Lee`, `Kuan`, `Frost` or `GammaMap`. Nodata cells stay nodata and have no part in their neighbours' windows. `GammaMap` gives nodata for some negative cells, where its equation has no real solution.
 - 2026-12-17: `slope_with_spacing`, `aspect_with_spacing` and `hillshade_with_spacing` take a `CellSpacing { x, y }`. `slope`, `aspect` and `hillshade` use the raster's cell size for both.
 - 2026-12-17: `TypedBand` has `I64`, `U64`, `CI16`, `CI32`, `CF32` and `CF64`, which `CogReader::read_window_typed` and `read_window_masked` return and `typed_tile_bytes` writes, sample for sample. `write_cog`, which takes f64 cells, refuses these formats. geolang-geotiff-reader is at 0.3.0.
 - 2026-12-13: `CogReader::rpc_coefficients` returns geolang-geotiff-reader's `RpcCoefficients` from the GeoTIFF RPCCoefficientTag, and `RpcCoefficients` is re-exported. geolang-geotiff-reader is at 0.2.4.

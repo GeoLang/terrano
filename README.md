@@ -22,6 +22,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Polygonize**: connected runs of equal cells traced as polygon rings with holes, for a classified raster
 - **Rasterize**: polygons burnt onto a grid by cell centre, holes cut out, the inverse of polygonize
 - **Focal statistics**: moving-window min/max/mean/sum/std/median/majority/range over a square or circular neighbourhood
+- **Despeckling**: Lee, Kuan, Frost and Gamma MAP filters for radar backscatter in linear power, over a square window
 - **Zonal statistics**: per-zone summary of one raster grouped by the labels of another
 - **GeoTIFF I/O**: read and write GeoTIFF rasters with origin, pixel size and every GeoKey. `GeoTiffMetadata::geo_keys` holds the GeoKeyDirectory with its double and ascii params as typed keys, written back unchanged, so a CRS with no EPSG code (ProjectedCSTypeGeoKey 32767, user-defined) survives a read and a write. `GeoKeyDirectory::epsg` gives the code when the file names one, and `GeoKeyDirectory::geographic` and `GeoKeyDirectory::projected` build the keys for a code of that kind. terrano carries the keys and does not interpret projection parameters. The reading is done by [geotiff-reader](https://github.com/GeoLang/geotiff-reader), and `GeoTiffMetadata`, `GeoKeyDirectory`, `GeoKey`, `GeoKeyValue`, `SampleFormat` and `CogLevel` are its types, re-exported
 - **Multi-band rasters**: `BandedRaster` holds RGB/RGBA or any band set on one grid, written and read as a multi-band GeoTIFF in any `SampleFormat`
