@@ -23,6 +23,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Sink filling**: `fill_sinks` raises depressions and flats one `f64` step per cell above the cell they spill into, so `flow_direction` gives every cell a downhill neighbour toward the raster edge or a nodata cell
 - **Depression breaching**: `breach_depressions` cuts the path out of each depression that removes the least ground, so flow goes through a road embankment near where the valley meets it. Run `fill_sinks` on its result to give the cuts and flats a gradient
 - **Multiple flow accumulation**: `multiple_flow_accumulation` takes the DEM from `fill_sinks` and splits each cell's flow over all its lower neighbours by slope to the fifth power
+- **LS factor**: `ls_factor` gives the slope length and steepness factor of the soil loss equation RUSLE by the method of Desmet and Govers (1996), corrected for flow to diagonal neighbours, from a DEM in metres and the same DEM drained by `fill_sinks`. Cells steeper than 60 percent are nodata
 - **Height above drainage**: `height_above_drainage` gives each cell's height above the stream cell its flow reaches
 - **Flood depth**: `flood_depth` gives the water depth of the cells below a level that are connected to given cells
 - **Map algebra**: unary (add, multiply, sqrt, abs, log) and binary (add, subtract, multiply, divide, min, max) operations

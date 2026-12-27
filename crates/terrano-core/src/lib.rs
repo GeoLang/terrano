@@ -19,6 +19,7 @@ pub mod grib;
 mod height_above_drainage;
 mod hydrology;
 mod least_cost;
+mod ls_factor;
 mod polygonize;
 mod raster;
 mod rasterize;
@@ -54,6 +55,7 @@ pub use geotiff_reader::{
 pub use height_above_drainage::height_above_drainage;
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use least_cost::{GridCell, LeastCosts, cumulative_cost, walking_time};
+pub use ls_factor::ls_factor;
 pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;

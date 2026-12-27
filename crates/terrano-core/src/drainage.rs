@@ -204,10 +204,30 @@ pub fn breach_depressions(dem: &Raster) -> Raster {
     ground
 }
 
-pub fn multiple_flow_accumulation(dem: &Raster) -> Raster {
+pub(crate) fn outflow_weights(
+    dem: &Raster,
+    index: usize,
+) -> Option<impl Iterator<Item = (usize, f64)> + Clone> {
     // holmgren 1994 recommends 4 to 6
     const SLOPE_EXPONENT: i32 = 5;
 
+    let elevations = dem.data();
+    let lower = neighbours(dem, index).filter_map(move |(other, distance)| {
+        let fall = elevations[index] - elevations[other];
+        let is_lower = !dem.is_nodata(elevations[other]) && fall > 0.0;
+        is_lower.then_some((other, fall, distance))
+    });
+    // f64 division rounds the subnormal falls fill_sinks leaves near 0.0 to a slope of 0
+    let (_, steepest_fall, steepest_distance) = lower
+        .clone()
+        .reduce(|a, b| if b.1 * a.2 > a.1 * b.2 { b } else { a })?;
+    Some(lower.map(move |(other, fall, distance)| {
+        let slope_ratio = fall / steepest_fall * (steepest_distance / distance);
+        (other, slope_ratio.powi(SLOPE_EXPONENT))
+    }))
+}
+
+pub fn multiple_flow_accumulation(dem: &Raster) -> Raster {
     let elevations = dem.data();
     let mut from_highest: Vec<usize> = (0..elevations.len())
         .filter(|&index| !dem.is_nodata(elevations[index]))
@@ -219,22 +239,9 @@ pub fn multiple_flow_accumulation(dem: &Raster) -> Raster {
         upstream_cells.data_mut()[index] = 0.0;
     }
     for index in from_highest {
-        let lower = neighbours(dem, index).filter_map(|(other, distance)| {
-            let fall = elevations[index] - elevations[other];
-            let is_lower = !dem.is_nodata(elevations[other]) && fall > 0.0;
-            is_lower.then_some((other, fall, distance))
-        });
-        // f64 division rounds the subnormal falls fill_sinks leaves near 0.0 to a slope of 0
-        let steepest = lower
-            .clone()
-            .reduce(|a, b| if b.1 * a.2 > a.1 * b.2 { b } else { a });
-        let Some((_, steepest_fall, steepest_distance)) = steepest else {
+        let Some(weights) = outflow_weights(dem, index) else {
             continue;
         };
-        let weights = lower.map(|(other, fall, distance)| {
-            let slope_ratio = fall / steepest_fall * (steepest_distance / distance);
-            (other, slope_ratio.powi(SLOPE_EXPONENT))
-        });
         let total: f64 = weights.clone().map(|(_, weight)| weight).sum();
         let outflow = upstream_cells.data()[index] + 1.0;
         for (other, weight) in weights {
