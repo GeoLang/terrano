@@ -1,4 +1,5 @@
 use std::f64::consts::PI;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use crate::Raster;
@@ -38,7 +39,7 @@ impl CellOnEarth {
         )
     }
 
-    fn columns_and_rows(&self, east: f64, north: f64) -> (f64, f64) {
+    pub fn columns_and_rows(&self, east: f64, north: f64) -> (f64, f64) {
         let (column, row) = (self.to_next_column, self.to_next_row);
         (
             (east * row.north - north * row.east) / self.determinant(),
@@ -153,6 +154,14 @@ impl Surface {
         }
     }
 
+    fn cosine_to(&self, direction: &[f64; 3]) -> f64 {
+        self.normal
+            .iter()
+            .zip(direction)
+            .map(|(normal, toward)| normal * toward)
+            .sum()
+    }
+
     fn diffuse_share(&self, sky_gradient: f64) -> f64 {
         // muneer 1990 as given by hofierka and suri 2002, equations 25 to 31
         let (sin_slope, cos_slope) = self.slope.sin_cos();
@@ -188,6 +197,27 @@ impl Surface {
         self.diffuse_share(sky_gradient) * (1.0 - beam_transmittance)
             + toward_sun * beam_transmittance
     }
+}
+
+fn surface_at<E>(
+    dem: &Raster,
+    row: usize,
+    column: usize,
+    place_of: &impl Fn(usize, usize) -> Result<CellOnEarth, E>,
+) -> Result<Option<(CellOnEarth, Surface)>, E> {
+    let (per_column, per_row) = gradient(dem, CellSpacing { x: 1.0, y: 1.0 }, row, column);
+    if per_column.is_nan() || dem.is_nodata(dem.data()[row * dem.width() + column]) {
+        return Ok(None);
+    }
+    let place = place_of(row, column)?;
+    let (east, north) = place.rise_per_metre(per_column, per_row);
+    Ok(Some((place, Surface::rising(east, north))))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SunPosition {
+    pub zenith_degrees: f64,
+    pub azimuth_degrees: f64,
 }
 
 const BLOCK_CELLS: usize = 16;
@@ -355,6 +385,60 @@ impl Sunbeam<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct SunOnSlopes {
+    pub incidence_cosine: Raster,
+    pub shaded: Raster,
+}
+
+pub fn sun_on_slopes<E>(
+    dem: &Raster,
+    sun: SunPosition,
+    (rows, columns): (Range<usize>, Range<usize>),
+    place_of: impl Fn(usize, usize) -> Result<CellOnEarth, E>,
+) -> Result<SunOnSlopes, E> {
+    let (sin_zenith, cos_zenith) = sun.zenith_degrees.to_radians().sin_cos();
+    let (sin_azimuth, cos_azimuth) = sun.azimuth_degrees.to_radians().sin_cos();
+    let toward_sun = [
+        sin_zenith * sin_azimuth,
+        sin_zenith * cos_azimuth,
+        cos_zenith,
+    ];
+    let terrain = Terrain::new(dem);
+    let nothing = Raster::new(columns.len(), rows.len(), dem.cell_size, f64::NAN);
+    let mut result = SunOnSlopes {
+        incidence_cosine: nothing.clone(),
+        shaded: nothing,
+    };
+    let has_neighbours = |row: usize, column: usize| {
+        (1..dem.height().saturating_sub(1)).contains(&row)
+            && (1..dem.width().saturating_sub(1)).contains(&column)
+    };
+    for row in rows.clone() {
+        for column in columns.clone() {
+            if !has_neighbours(row, column) {
+                continue;
+            }
+            let Some((place, surface)) = surface_at(dem, row, column, &place_of)? else {
+                continue;
+            };
+            let cosine = surface.cosine_to(&toward_sun);
+            let is_blocked = || {
+                let sunbeam = terrain.sunbeam((row, column), &place, toward_sun);
+                sunbeam.starts_below_the_ground() || sunbeam.is_blocked_from(1)
+            };
+            // cosines interpolated between a slope that faces away and a cast shadow can be above 0
+            let is_shaded = cosine <= 0.0 || (sin_zenith > 0.0 && is_blocked());
+            let (row, column) = (row - rows.start, column - columns.start);
+            result.incidence_cosine.set(row, column, cosine);
+            result
+                .shaded
+                .set(row, column, f64::from(u8::from(is_shaded)));
+        }
+    }
+    Ok(result)
+}
+
 const HOURS_PER_RADIAN: f64 = 12.0 / PI;
 const LONGEST_TIME_STEP_HOURS: f64 = 5.0 / 60.0;
 
@@ -399,12 +483,7 @@ impl Day<'_> {
                 sin_latitude * sun.sin_declination + cos_latitude * sun.cos_declination * cos_hour,
             ];
             let sin_altitude = toward_sun[2];
-            let sin_incidence: f64 = surface
-                .normal
-                .iter()
-                .zip(&toward_sun)
-                .map(|(normal, sun)| normal * sun)
-                .sum();
+            let sin_incidence = surface.cosine_to(&toward_sun);
             let diffuse = self.atmosphere.diffuse_transmittance(sin_altitude);
             let faces_sun = sin_incidence > 0.0;
             let sunbeam = self.terrain.sunbeam(cell, place, toward_sun);
@@ -479,14 +558,9 @@ pub fn daily_sun<E: Send>(
                 return Ok(());
             };
             for column in 1..width - 1 {
-                let (per_column, per_row) =
-                    gradient(dem, CellSpacing { x: 1.0, y: 1.0 }, row, column);
-                if per_column.is_nan() || dem.is_nodata(dem.data()[row * width + column]) {
+                let Some((place, surface)) = surface_at(dem, row, column, &place_of)? else {
                     continue;
-                }
-                let place = place_of(row, column)?;
-                let (east, north) = place.rise_per_metre(per_column, per_row);
-                let surface = Surface::rising(east, north);
+                };
                 let totals = day.cell_totals((row, column), &place, &surface);
                 energy[column] = totals.watt_hours;
                 hours[column] = totals.sun_hours;
@@ -776,5 +850,73 @@ mod tests {
             },
         );
         assert_eq!(error.unwrap_err(), "no place");
+    }
+
+    #[test]
+    fn the_sun_incidence_cosine_follows_the_angle_between_slope_and_sun() {
+        let cosine = |steepness_degrees: f64, facing_degrees: f64, turned_degrees: f64| {
+            // columns of 10 m and rows of 20 m on a grid turned clockwise from north
+            let (sin_turn, cos_turn) = turned_degrees.to_radians().sin_cos();
+            let place = CellOnEarth {
+                to_next_column: GroundOffset {
+                    east: 10.0 * cos_turn,
+                    north: -10.0 * sin_turn,
+                },
+                to_next_row: GroundOffset {
+                    east: -20.0 * sin_turn,
+                    north: -20.0 * cos_turn,
+                },
+                ..north_up(46.0, 10.0)
+            };
+            let fall = steepness_degrees.to_radians().tan();
+            let (sin_facing, cos_facing) = facing_degrees.to_radians().sin_cos();
+            let dem = grid(3, |row, column| {
+                let along =
+                    |offset: GroundOffset| offset.east * sin_facing + offset.north * cos_facing;
+                -fall * (column * along(place.to_next_column) + row * along(place.to_next_row))
+            });
+            let sun = SunPosition {
+                zenith_degrees: 40.0,
+                azimuth_degrees: 150.0,
+            };
+            let cosines = sun_on_slopes(&dem, sun, (0..3, 0..3), |_, _| Ok::<_, Infallible>(place))
+                .unwrap()
+                .incidence_cosine;
+            assert!(cosines.get(0, 1).unwrap().is_nan());
+            cosines.get(1, 1).unwrap()
+        };
+        for (steepness, facing, degrees_to_the_sun) in
+            [(0.0, 0.0, 40.0), (30.0, 150.0, 10.0), (60.0, 330.0, 100.0)]
+        {
+            for turned in [0.0, 25.0] {
+                let found = cosine(steepness, facing, turned);
+                let expected = f64::to_radians(degrees_to_the_sun).cos();
+                assert!((found - expected).abs() < 1e-9, "{found} {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wall_shades_the_ground_behind_it_as_far_as_its_shadow_reaches() {
+        // the sun stands in the south at 45 degrees, so a wall 95 m high in row 30 shades 9 cells of 10 m north of it
+        let dem = grid(41, |row, _| if row == 30.0 { 95.0 } else { 0.0 });
+        let sun = SunPosition {
+            zenith_degrees: 45.0,
+            azimuth_degrees: 180.0,
+        };
+        let place = north_up(46.0, 10.0);
+        let shaded_rows = |rows: Range<usize>| -> Vec<usize> {
+            let shadow = sun_on_slopes(&dem, sun, (rows.clone(), 20..21), |_, _| {
+                Ok::<_, Infallible>(place)
+            })
+            .unwrap()
+            .shaded;
+            rows.clone()
+                .filter(|row| shadow.get(row - rows.start, 0) == Some(1.0))
+                .collect()
+        };
+        // row 29 lies on the wall's foot and faces away from the sun
+        assert_eq!(shaded_rows(1..40), (21..30).collect::<Vec<_>>());
+        assert_eq!(shaded_rows(18..24), [21, 22, 23]);
     }
 }

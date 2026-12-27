@@ -61,7 +61,10 @@ pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;
 pub use runoff::{Runoff, Storm, estimated_runoff_cell_steps, runoff};
-pub use solar::{CellOnEarth, ClearSky, DailySun, GroundOffset, daily_sun};
+pub use solar::{
+    CellOnEarth, ClearSky, DailySun, GroundOffset, SunOnSlopes, SunPosition, daily_sun,
+    sun_on_slopes,
+};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,

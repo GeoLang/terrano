@@ -17,6 +17,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Least cost paths**: `cumulative_cost` accumulates a cost raster outwards from start cells and `walking_time` the seconds a walker takes over a DEM in metres, by Naismith's rule with Langmuir's correction for descents. `LeastCosts::path_to` gives the cells of the cheapest path. Dijkstra's search over 16 moves, with nodata as a barrier
 - **Solar energy**: `daily_sun` sums the clear sky energy in Wh/m2 and the hours of direct sun each cell of a DEM gets on one day, with terrain shadows
 - **Runoff**: water depth and discharge at the end of a storm of steady rain, from a shallow water solver over the DEM with Manning friction and a constant infiltration rate
+- **Sun on slopes**: `sun_on_slopes` gives the cosine of the angle between the sun and each slope of a DEM, and the cells without direct light
 - **Watershed delineation**: every cell of a D8 flow direction raster labelled by the pit, flat or edge cell it drains to. Pour points are found by tracing, not supplied
 - **Flow direction**: D8 flow direction from a DEM
 - **Flow accumulation**: count of upstream cells draining into each cell
