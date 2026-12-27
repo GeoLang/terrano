@@ -48,10 +48,11 @@ impl Derivatives {
         -bend / (squared_gradient * (1.0 + squared_gradient).powf(1.5))
     }
 
-    fn plan_curvature(&self) -> f64 {
+    fn tangential_curvature(&self) -> f64 {
         let Derivatives { dx, dy, .. } = self;
+        let squared_gradient = dx * dx + dy * dy;
         let bend = self.dxx * dy * dy - 2.0 * self.dxy * dx * dy + self.dyy * dx * dx;
-        -bend / (dx * dx + dy * dy).powf(1.5)
+        -bend / (squared_gradient * (1.0 + squared_gradient).sqrt())
     }
 }
 
@@ -76,8 +77,8 @@ pub fn profile_curvature(dem: &Raster, spacing: CellSpacing) -> Raster {
     map_derivatives(dem, spacing, Derivatives::profile_curvature)
 }
 
-pub fn plan_curvature(dem: &Raster, spacing: CellSpacing) -> Raster {
-    map_derivatives(dem, spacing, Derivatives::plan_curvature)
+pub fn tangential_curvature(dem: &Raster, spacing: CellSpacing) -> Raster {
+    map_derivatives(dem, spacing, Derivatives::tangential_curvature)
 }
 
 #[cfg(test)]
@@ -100,7 +101,7 @@ mod tests {
 
     // the cell 30 east and 40 south of the middle, 50 away from it
     fn curvatures(dem: &Raster) -> [f64; 2] {
-        [profile_curvature, plan_curvature]
+        [profile_curvature, tangential_curvature]
             .map(|curvature| curvature(dem, SPACING).get(11, 13).unwrap())
     }
 
@@ -114,10 +115,12 @@ mod tests {
     fn a_dome_is_convex_and_a_bowl_concave() {
         // contours are circles, so 50 from the top their curvature is 1 / 50, and the slope there is 0.01 * 50
         let profile = 0.01 / 1.25f64.powf(1.5);
+        let sine_of_slope = 0.5 / 1.25f64.sqrt();
+        let tangential = 0.02 * sine_of_slope;
         let dome = terrain(|x, y| 500.0 - 0.005 * (x * x + y * y));
-        assert_close(curvatures(&dome), [profile, 0.02]);
+        assert_close(curvatures(&dome), [profile, tangential]);
         let bowl = terrain(|x, y| 0.005 * (x * x + y * y));
-        assert_close(curvatures(&bowl), [-profile, -0.02]);
+        assert_close(curvatures(&bowl), [-profile, -tangential]);
     }
 
     #[test]
@@ -125,7 +128,9 @@ mod tests {
         // the contour x * y = 1200 has curvature 2 * 1200 / 50^3
         let saddle = terrain(|x, y| 0.01 * x * y);
         let profile = -(2.0 * 0.01 * 0.4 * 0.3) / (0.25 * 1.25f64.powf(1.5));
-        assert_close(curvatures(&saddle), [profile, 2400.0 / 125_000.0]);
+        let sine_of_slope = 0.5 / 1.25f64.sqrt();
+        let tangential = 2400.0 / 125_000.0 * sine_of_slope;
+        assert_close(curvatures(&saddle), [profile, tangential]);
     }
 
     #[test]
@@ -138,14 +143,14 @@ mod tests {
     fn a_window_with_nodata_or_past_the_edge_is_nodata() {
         let mut dem = terrain(|x, y| 0.005 * (x * x + y * y));
         dem.set(11, 13, -9999.0);
-        let plan = plan_curvature(&dem, SPACING);
+        let tangential = tangential_curvature(&dem, SPACING);
         for (row, col, present) in [
             (11, 13, false),
             (10, 12, false),
             (9, 12, true),
             (0, 5, false),
         ] {
-            let value = plan.get(row, col).unwrap();
+            let value = tangential.get(row, col).unwrap();
             assert_eq!(!value.is_nan(), present, "row {row} column {col}");
         }
     }

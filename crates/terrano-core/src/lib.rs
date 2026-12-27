@@ -37,7 +37,7 @@ pub use cog::{
     typed_tile_bytes, write_cog, write_cog_bands, write_cog_encoded_tiles, write_cog_tiles,
 };
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
-pub use curvature::{plan_curvature, profile_curvature};
+pub use curvature::{profile_curvature, tangential_curvature};
 pub use despeckle::{DespeckleFilter, despeckle};
 pub use drainage::{breach_depressions, multiple_flow_accumulation};
 pub use error::Error;

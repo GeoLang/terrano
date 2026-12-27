@@ -10,7 +10,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 ## Features
 
 - **Terrain analysis**: hillshade (0 to 255), slope in degrees and aspect in degrees clockwise from north, all from Horn's 3x3 gradient. `slope_with_spacing` and its siblings take separate x and y cell sizes
-- **Curvature**: `profile_curvature` down the slope and `plan_curvature` of the contour line, per map unit, convex positive
+- **Curvature**: `profile_curvature` down the slope and `tangential_curvature` across it, per map unit, convex positive
 - **Landforms**: `geomorphon` classifies a DEM into the ten landforms of Jasiewicz and Stepinski (2013), from the ground in eight directions out to a search distance
 - **Contours**: lines at a given interval and base, segments joined into connected lines. Each vertex is a cell plus the fraction of the way to its neighbour's center, so windows of one raster sharing an edge put a crossing on it at the same place
 - **Viewshed**: line-of-sight visibility from an observer cell, ray cast to every cell inside a radius
@@ -23,6 +23,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Sink filling**: `fill_sinks` raises depressions and flats one `f64` step per cell above the cell they spill into, so `flow_direction` gives every cell a downhill neighbour toward the raster edge or a nodata cell
 - **Depression breaching**: `breach_depressions` cuts the path out of each depression that removes the least ground, so flow goes through a road embankment near where the valley meets it. Run `fill_sinks` on its result to give the cuts and flats a gradient
 - **Multiple flow accumulation**: `multiple_flow_accumulation` takes the DEM from `fill_sinks` and splits each cell's flow over all its lower neighbours by slope to the fifth power
+- **Height above drainage**: `height_above_drainage` gives each cell's height above the stream cell its flow reaches
+- **Flood depth**: `flood_depth` gives the water depth of the cells below a level that are connected to given cells
 - **Map algebra**: unary (add, multiply, sqrt, abs, log) and binary (add, subtract, multiply, divide, min, max) operations
 - **Reclassification**: value ranges mapped to class values
 - **Polygonize**: connected runs of equal cells traced as polygon rings with holes, for a classified raster

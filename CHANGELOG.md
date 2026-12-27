@@ -12,6 +12,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-27: `flood_depth` gives the water depth of the cells below a level that are connected to given cells, and `height_above_drainage` each cell's height above the stream cell its flow reaches.
+- 2026-12-27: `cumulative_cost` and `walking_time` give the least accumulated cost over a cost raster and the walking time over a DEM from start cells, and `LeastCosts::path_to` the cheapest path to a cell.
+- 2026-12-27: `breach_depressions` cuts the path out of each depression that removes the least ground, for use before `fill_sinks`. `multiple_flow_accumulation` splits each cell's flow over all its lower neighbours by slope to the fifth power.
+- 2026-12-27: `geomorphon` classifies a DEM into the ten landforms of Jasiewicz and Stepinski (2013), with `Landform` for the codes 1 to 10 and 0 as nodata.
+- 2026-12-27: `profile_curvature` and `tangential_curvature` give the curvature down the slope and across it, per map unit, convex positive.
+- 2026-12-27: `daily_sun` gives the clear sky solar energy in Wh/m2 and the hours of direct sun of one day for each cell of a DEM, with terrain shadows.
 - 2026-12-22: `despeckle(raster, radius, filter)` filters radar speckle in linear power with `DespeckleFilter::Lee`, `Kuan`, `Frost` or `GammaMap`. Nodata cells stay nodata and have no part in their neighbours' windows. `GammaMap` gives nodata for some negative cells, where its equation has no real solution.
 - 2026-12-17: `slope_with_spacing`, `aspect_with_spacing` and `hillshade_with_spacing` take a `CellSpacing { x, y }`. `slope`, `aspect` and `hillshade` use the raster's cell size for both.
 - 2026-12-17: `TypedBand` has `I64`, `U64`, `CI16`, `CI32`, `CF32` and `CF64`, which `CogReader::read_window_typed` and `read_window_masked` return and `typed_tile_bytes` writes, sample for sample. `write_cog`, which takes f64 cells, refuses these formats. geolang-geotiff-reader is at 0.3.0.
