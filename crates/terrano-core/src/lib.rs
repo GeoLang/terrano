@@ -9,9 +9,11 @@ mod cog;
 mod contour;
 mod despeckle;
 mod error;
+mod flood;
 mod focal;
 mod geotiff;
 pub mod grib;
+mod height_above_drainage;
 mod hydrology;
 mod polygonize;
 mod raster;
@@ -32,6 +34,7 @@ pub use cog::{
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
 pub use despeckle::{DespeckleFilter, despeckle};
 pub use error::Error;
+pub use flood::flood_depth;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
 pub use geotiff::{
     SampleGrid, TypedBand, read_geotiff, read_geotiff_bands, write_geotiff, write_geotiff_bands,
@@ -40,6 +43,7 @@ pub use geotiff_reader::{
     CogLevel, Complex, GT_RASTER_TYPE_KEY, GeoKey, GeoKeyDirectory, GeoKeyValue, GeoTiffMetadata,
     Georeferencing, Nodata, RASTER_PIXEL_IS_AREA, RpcCoefficients, Sample, SampleFormat,
 };
+pub use height_above_drainage::height_above_drainage;
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
