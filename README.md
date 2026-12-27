@@ -18,6 +18,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Flow accumulation**: count of upstream cells draining into each cell
 - **Stream ordering**: Strahler order for cells above a flow accumulation threshold
 - **Sink filling**: `fill_sinks` raises depressions and flats one `f64` step per cell above the cell they spill into, so `flow_direction` gives every cell a downhill neighbour toward the raster edge or a nodata cell
+- **Depression breaching**: `breach_depressions` cuts the path out of each depression that removes the least ground, so flow goes through a road embankment near where the valley meets it. Run `fill_sinks` on its result to give the cuts and flats a gradient
+- **Multiple flow accumulation**: `multiple_flow_accumulation` takes the DEM from `fill_sinks` and splits each cell's flow over all its lower neighbours by slope to the fifth power
 - **Map algebra**: unary (add, multiply, sqrt, abs, log) and binary (add, subtract, multiply, divide, min, max) operations
 - **Reclassification**: value ranges mapped to class values
 - **Polygonize**: connected runs of equal cells traced as polygon rings with holes, for a classified raster

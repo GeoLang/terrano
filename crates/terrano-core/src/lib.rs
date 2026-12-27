@@ -8,6 +8,7 @@ mod banded;
 mod cog;
 mod contour;
 mod despeckle;
+mod drainage;
 mod error;
 mod flood;
 mod focal;
@@ -34,6 +35,7 @@ pub use cog::{
 };
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
 pub use despeckle::{DespeckleFilter, despeckle};
+pub use drainage::{breach_depressions, multiple_flow_accumulation};
 pub use error::Error;
 pub use flood::flood_depth;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
