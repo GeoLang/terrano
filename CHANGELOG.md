@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 
 - 2026-12-27: `sun_on_slopes` gives the cosine of the angle between the sun and each slope of a DEM, and the cells without direct light, for one position of the sun.
 - 2026-12-27: `flood_depth` gives the water depth of the cells below a level that are connected to given cells, and `height_above_drainage` each cell's height above the stream cell its flow reaches.
-- 2026-12-27: `runoff` gives the water depth and the discharge at the end of a storm over a DEM, the same on any number of threads, and `estimated_runoff_cell_steps` how long a run takes.
+- 2026-12-27: `runoff` gives the water depth, the discharge leaving each cell and the discharge per metre of width at the end of a storm over a DEM, the same on any number of threads, and `estimated_runoff_cell_steps` how long a run takes.
 - 2026-12-27: `GapFill` fills the cells of one date from the nearest clear dates before and after, weighted by days, up to a longest gap, and gives the days to the nearest clear date.
 - 2026-12-27: `ls_factor` gives the slope length and steepness factor of the soil loss equation RUSLE by the method of Desmet and Govers (1996), corrected for flow to diagonal neighbours. Cells steeper than 60 percent are nodata.
 - 2026-12-27: `cumulative_cost` and `walking_time` give the least accumulated cost over a cost raster and the walking time over a DEM from start cells, and `LeastCosts::path_to` the cheapest path to a cell.

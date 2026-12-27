@@ -43,6 +43,7 @@ impl Storm {
 pub struct Runoff {
     pub depth: Raster,
     pub discharge: Raster,
+    pub discharge_per_metre: Raster,
     pub outflow_volume: f64,
     pub infiltration_volume: f64,
 }
@@ -556,6 +557,7 @@ pub fn runoff(dem: &Raster, storm: &Storm) -> Result<Runoff, Error> {
 
     let (width, height, cell_size) = (grid.width, grid.height, grid.cell_size);
     let mut discharge = Raster::new(width, height, cell_size, dem.nodata);
+    let mut discharge_per_metre = Raster::new(width, height, cell_size, dem.nodata);
     let mut depth = Raster::new(width, height, cell_size, dem.nodata);
     for row in 0..height {
         for column in 0..width {
@@ -568,11 +570,15 @@ pub fn runoff(dem: &Raster, storm: &Storm) -> Result<Runoff, Error> {
                 .faces_of(&water.across_columns, &water.across_rows, row, column)
                 .map(|face| face.flow);
             discharge.set(row, column, outflow(flows) * cell_size);
+            let [west, east, north, south] = flows;
+            let (eastward, southward) = (0.5 * (west + east), 0.5 * (north + south));
+            discharge_per_metre.set(row, column, eastward.hypot(southward));
         }
     }
     Ok(Runoff {
         depth,
         discharge,
+        discharge_per_metre,
         outflow_volume,
         infiltration_volume: infiltrated_depth * cell_size * cell_size,
     })
@@ -741,6 +747,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn discharge_per_metre_on_a_plane_is_the_rain_on_the_flow_line_above() {
+        let (side, cell_size) = (40, 10.0);
+        for (east, south) in [(1.0_f64, 0.0), (2.0, 1.0), (1.0, 1.0)] {
+            let length = east.hypot(south);
+            let (east, south) = (east / length, south / length);
+            let plane = dem(side, side, cell_size, |column, row| {
+                500.0 - 0.1 * cell_size * (east * column as f64 + south * row as f64)
+            });
+            let rain = storm(3600.0);
+            let per_metre = runoff(&plane, &rain).unwrap().discharge_per_metre;
+            for column in 6..side - 6 {
+                // the flow line through this cell starts at the west edge
+                let row = side / 2 + column / 2;
+                let distance = (column as f64 + 0.5) * cell_size / east;
+                let expected = rain.rainfall_metres_per_second * distance;
+                let got = per_metre.get(row, column).unwrap();
+                assert!(
+                    (got / expected - 1.0).abs() < 0.02,
+                    "direction {east} {south}, column {column}: {got} is not {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discharge_per_metre_added_over_a_channel_is_the_rain_upstream() {
+        let (cell_size, hillside, channel, fall_along, fall_across) =
+            (10.0, 100.0, 20.0, 0.02, 0.05);
+        let length = 400.0;
+        let side = 45;
+        let rain = storm(3600.0);
+        for degrees in [0.0_f64, 27.0, 45.0] {
+            let (sine, cosine) = degrees.to_radians().sin_cos();
+            let along_and_from_axis = |column: usize, row: usize| {
+                let middle = 0.5 * side as f64;
+                let east = (column as f64 + 0.5 - middle) * cell_size;
+                let south = (row as f64 + 0.5 - middle) * cell_size;
+                (
+                    east * sine + south * cosine + 0.5 * length,
+                    (east * cosine - south * sine).abs(),
+                )
+            };
+            let valley = dem(side, side, cell_size, |column, row| {
+                let (along, from_axis) = along_and_from_axis(column, row);
+                if !(0.0..length).contains(&along) || from_axis > hillside + 0.5 * channel {
+                    return NODATA;
+                }
+                let above_channel = fall_across * (from_axis - 0.5 * channel).max(0.0);
+                100.0 + above_channel - fall_along * along
+            });
+            let per_metre = runoff(&valley, &rain).unwrap().discharge_per_metre;
+            let rows = side / 2..side / 2 + 10;
+            let mut added = 0.0;
+            for row in rows.clone() {
+                for column in 0..side {
+                    let (_, from_axis) = along_and_from_axis(column, row);
+                    if from_axis < 0.5 * channel + cell_size {
+                        added += per_metre.get(row, column).unwrap() * cell_size * cell_size;
+                    }
+                }
+            }
+            let piece = rows.len() as f64 * cell_size / cosine;
+            let got = added / piece;
+            let middle_row = 0.5 * (rows.start + rows.end) as f64;
+            let along = 0.5 * length + (middle_row - 0.5 * side as f64) * cell_size / cosine;
+            // flow lines that start at the north border and not at the ridge end above this point
+            let ridge_reached = hillside * fall_along / fall_across;
+            let area = 2.0 * hillside * (along - 0.5 * ridge_reached) + along * channel;
+            let expected = rain.rainfall_metres_per_second * area;
+            assert!(
+                (got / expected - 1.0).abs() < 0.1,
+                "{degrees} degrees: {got} is not {expected}"
+            );
+        }
+    }
+
     fn gullies(column: usize, row: usize) -> f64 {
         let (x, y) = (column as f64, row as f64);
         900.0 - 4.0 * y + 8.0 * (std::f64::consts::TAU * (x + 0.25 * y) / 12.0).cos()
@@ -887,7 +970,7 @@ mod tests {
         let bits_on = |threads: usize| {
             let result = on_threads(threads, || runoff(&pits, &absorbing)).unwrap();
             let volumes = [result.outflow_volume, result.infiltration_volume];
-            let rasters = [result.depth, result.discharge];
+            let rasters = [result.depth, result.discharge, result.discharge_per_metre];
             let cells = rasters.iter().flat_map(|raster| raster.data()).copied();
             cells.chain(volumes).map(f64::to_bits).collect::<Vec<u64>>()
         };
