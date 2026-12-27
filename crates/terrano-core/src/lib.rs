@@ -22,6 +22,7 @@ mod least_cost;
 mod polygonize;
 mod raster;
 mod rasterize;
+mod solar;
 mod terrain;
 mod timeseries;
 mod viewshed;
@@ -56,6 +57,7 @@ pub use least_cost::{GridCell, LeastCosts, cumulative_cost, walking_time};
 pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;
+pub use solar::{CellOnEarth, ClearSky, DailySun, GroundOffset, daily_sun};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,
