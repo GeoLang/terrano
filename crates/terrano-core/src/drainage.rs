@@ -2,7 +2,10 @@ use crate::Raster;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-fn neighbours(dem: &Raster, index: usize) -> impl Iterator<Item = (usize, f64)> + Clone + use<> {
+pub(crate) fn neighbours(
+    dem: &Raster,
+    index: usize,
+) -> impl Iterator<Item = (usize, f64)> + Clone + use<> {
     let (width, height) = (dem.width(), dem.height());
     let (row, column) = (index / width, index % width);
     let straight = dem.cell_size;

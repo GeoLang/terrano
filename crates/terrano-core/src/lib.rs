@@ -23,6 +23,7 @@ mod ls_factor;
 mod polygonize;
 mod raster;
 mod rasterize;
+mod runoff;
 mod solar;
 mod terrain;
 mod timeseries;
@@ -59,6 +60,7 @@ pub use ls_factor::ls_factor;
 pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;
+pub use runoff::{Runoff, Storm, estimated_runoff_cell_steps, runoff};
 pub use solar::{CellOnEarth, ClearSky, DailySun, GroundOffset, daily_sun};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
