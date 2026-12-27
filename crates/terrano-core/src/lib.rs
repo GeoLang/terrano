@@ -7,11 +7,13 @@ mod algebra;
 mod banded;
 mod cog;
 mod contour;
+mod curvature;
 mod despeckle;
 mod drainage;
 mod error;
 mod flood;
 mod focal;
+mod geomorphon;
 mod geotiff;
 pub mod grib;
 mod height_above_drainage;
@@ -34,11 +36,13 @@ pub use cog::{
     typed_tile_bytes, write_cog, write_cog_bands, write_cog_encoded_tiles, write_cog_tiles,
 };
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
+pub use curvature::{plan_curvature, profile_curvature};
 pub use despeckle::{DespeckleFilter, despeckle};
 pub use drainage::{breach_depressions, multiple_flow_accumulation};
 pub use error::Error;
 pub use flood::flood_depth;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
+pub use geomorphon::{Landform, geomorphon};
 pub use geotiff::{
     SampleGrid, TypedBand, read_geotiff, read_geotiff_bands, write_geotiff, write_geotiff_bands,
 };

@@ -103,7 +103,7 @@ pub fn aspect_with_spacing(dem: &Raster, spacing: CellSpacing) -> Raster {
 }
 
 /// Compute gradient (dz/dx, dz/dy) using Horn's method (3x3 neighbourhood).
-fn gradient(dem: &Raster, spacing: CellSpacing, row: usize, col: usize) -> (f64, f64) {
+pub(crate) fn gradient(dem: &Raster, spacing: CellSpacing, row: usize, col: usize) -> (f64, f64) {
     let get = |r: usize, c: usize| -> f64 { dem.get(r, c).unwrap_or(dem.nodata) };
 
     let a = get(row - 1, col - 1);

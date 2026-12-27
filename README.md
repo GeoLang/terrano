@@ -10,6 +10,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 ## Features
 
 - **Terrain analysis**: hillshade (0 to 255), slope in degrees and aspect in degrees clockwise from north, all from Horn's 3x3 gradient. `slope_with_spacing` and its siblings take separate x and y cell sizes
+- **Curvature**: `profile_curvature` down the slope and `plan_curvature` of the contour line, per map unit, convex positive
+- **Landforms**: `geomorphon` classifies a DEM into the ten landforms of Jasiewicz and Stepinski (2013), from the ground in eight directions out to a search distance
 - **Contours**: lines at a given interval and base, segments joined into connected lines. Each vertex is a cell plus the fraction of the way to its neighbour's center, so windows of one raster sharing an edge put a crossing on it at the same place
 - **Viewshed**: line-of-sight visibility from an observer cell, ray cast to every cell inside a radius
 - **Least cost paths**: `cumulative_cost` accumulates a cost raster outwards from start cells and `walking_time` the seconds a walker takes over a DEM in metres, by Naismith's rule with Langmuir's correction for descents. `LeastCosts::path_to` gives the cells of the cheapest path. Dijkstra's search over 16 moves, with nodata as a barrier
