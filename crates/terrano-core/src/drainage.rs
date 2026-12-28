@@ -30,7 +30,7 @@ pub(crate) fn neighbours(
     })
 }
 
-fn is_outlet(dem: &Raster, index: usize) -> bool {
+pub(crate) fn is_outlet(dem: &Raster, index: usize) -> bool {
     let (row, column) = (index / dem.width(), index % dem.width());
     let on_edge = row == 0 || column == 0 || row + 1 == dem.height() || column + 1 == dem.width();
     on_edge || neighbours(dem, index).any(|(other, _)| dem.is_nodata(dem.data()[other]))

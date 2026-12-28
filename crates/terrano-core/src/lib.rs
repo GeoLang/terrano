@@ -5,6 +5,7 @@
 
 mod algebra;
 mod banded;
+mod basin;
 mod cog;
 mod contour;
 mod curvature;
@@ -25,6 +26,7 @@ mod raster;
 mod rasterize;
 mod runoff;
 mod solar;
+mod storm_runoff;
 mod terrain;
 mod timeseries;
 mod viewshed;
@@ -33,6 +35,10 @@ mod zonal;
 
 pub use algebra::{BinaryOp, UnaryOp, reclassify};
 pub use banded::BandedRaster;
+pub use basin::{
+    Basin, BasinRelief, HEIGHT_CURVE_POINTS, NearestStream, StreamSearch, basin_above,
+    basin_relief, nearest_stream,
+};
 pub use cog::{
     CogParams, CogReader, CogTile, Compression, EncodedTile, MaskedBands, Overview, Predictor,
     RangeRead, cog_tile_order, encoded_mask_tile, encoded_tile, extract_tile, generate_overviews,
@@ -65,6 +71,7 @@ pub use solar::{
     CellOnEarth, ClearSky, DailySun, GroundOffset, SunOnSlopes, SunPosition, daily_sun,
     sun_on_slopes,
 };
+pub use storm_runoff::{curve_number_runoff_mm, kirpich_minutes, watershed_lag_minutes};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,

@@ -27,6 +27,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Multiple flow accumulation**: `multiple_flow_accumulation` takes the DEM from `fill_sinks` and splits each cell's flow over all its lower neighbours by slope to the fifth power
 - **LS factor**: `ls_factor` gives the slope length and steepness factor of the soil loss equation RUSLE by the method of Desmet and Govers (1996), corrected for flow to diagonal neighbours, from a DEM in metres and the same DEM drained by `fill_sinks`. Cells steeper than 60 percent are nodata
 - **Height above drainage**: `height_above_drainage` gives each cell's height above the stream cell its flow reaches
+- **Basin above a point**: `nearest_stream` finds the stream cell nearest to a point, `basin_above` the cells that drain through it with their longest flow path, and whether the basin reaches the edge, and `basin_relief` its mean slope, mean height and height curve
+- **Storm runoff**: `curve_number_runoff_mm` is the NRCS curve number method, `kirpich_minutes` and `watershed_lag_minutes` give a time of concentration
 - **Flood depth**: `flood_depth` gives the water depth of the cells below a level that are connected to given cells
 - **Map algebra**: unary (add, multiply, sqrt, abs, log) and binary (add, subtract, multiply, divide, min, max) operations
 - **Reclassification**: value ranges mapped to class values
