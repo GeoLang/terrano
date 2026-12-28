@@ -1,4 +1,3 @@
-use crate::focal::{Neighborhood, window_cells, window_offsets};
 use crate::{Error, Raster};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,7 +76,10 @@ pub fn despeckle(raster: &Raster, radius: usize, filter: DespeckleFilter) -> Res
     filter.check()?;
     let (width, height) = (raster.width(), raster.height());
     let mut result = Raster::new(width, height, raster.cell_size, raster.nodata);
-    let offsets = window_offsets(radius, Neighborhood::Square);
+    let reach = radius as isize;
+    let offsets: Vec<(isize, isize)> = (-reach..=reach)
+        .flat_map(|rows| (-reach..=reach).map(move |cols| (rows, cols)))
+        .collect();
     let mut window: Vec<WindowCell> = Vec::with_capacity(offsets.len());
 
     for row in 0..height {
@@ -87,12 +89,14 @@ pub fn despeckle(raster: &Raster, radius: usize, filter: DespeckleFilter) -> Res
                 continue;
             }
             window.clear();
-            window.extend(
-                window_cells(raster, &offsets, row, col).map(|((rows, cols), value)| WindowCell {
+            window.extend(offsets.iter().filter_map(|&(rows, cols)| {
+                let value =
+                    raster.get(row.checked_add_signed(rows)?, col.checked_add_signed(cols)?)?;
+                (!raster.is_nodata(value)).then(|| WindowCell {
                     value,
                     distance: ((rows * rows + cols * cols) as f64).sqrt(),
-                }),
-            );
+                })
+            }));
             result.set(row, col, filtered(&window, center, filter));
         }
     }

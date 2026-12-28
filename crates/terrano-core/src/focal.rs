@@ -2,6 +2,8 @@
 //! which is how a noisy grid gets smoothed, a classified one gets its majority
 //! filter, and local relief gets measured.
 
+use std::ops::Range;
+
 use crate::Raster;
 
 /// Which summary a focal pass reports.
@@ -32,111 +34,376 @@ pub enum Neighborhood {
 /// stays nodata rather than being filled from its neighbours, which would grow
 /// the data area on every pass.
 pub fn focal_stats(raster: &Raster, radius: usize, shape: Neighborhood, stat: FocalStat) -> Raster {
-    let (w, h) = (raster.width(), raster.height());
-    let mut result = Raster::new(w, h, raster.cell_size, raster.nodata);
-    let offsets = window_offsets(radius, shape);
-    let mut sample: Vec<f64> = Vec::with_capacity(offsets.len());
+    let half_widths: Vec<usize> = (0..=2 * radius)
+        .map(|window_row| match shape {
+            Neighborhood::Square => radius,
+            Neighborhood::Circle => (radius.pow(2) - window_row.abs_diff(radius).pow(2)).isqrt(),
+        })
+        .collect();
+    match stat {
+        FocalStat::Min => combined_windows(raster, &half_widths, |cells: Extremes| cells.lowest),
+        FocalStat::Max => combined_windows(raster, &half_widths, |cells: Extremes| cells.highest),
+        FocalStat::Range => combined_windows(raster, &half_widths, |cells: Extremes| {
+            cells.highest - cells.lowest
+        }),
+        FocalStat::Sum => combined_windows(raster, &half_widths, |cells: Totals| cells.sum),
+        FocalStat::Mean => combined_windows(raster, &half_widths, |cells: Totals| {
+            cells.sum / cells.count
+        }),
+        FocalStat::Std => combined_windows(raster, &half_widths, |cells: Deviations| {
+            (cells.squares / cells.count).sqrt()
+        }),
+        FocalStat::Median => ranked_windows::<RankSet>(raster, &half_widths),
+        FocalStat::Majority => ranked_windows::<RankCounts>(raster, &half_widths),
+    }
+}
 
-    for row in 0..h {
-        for col in 0..w {
-            let center = raster.get(row, col).unwrap();
-            if raster.is_nodata(center) {
-                continue;
+trait CellSummary: Copy {
+    const EMPTY: Self;
+    fn of(value: f64) -> Self;
+    fn with(self, other: Self) -> Self;
+}
+
+#[derive(Clone, Copy)]
+struct Extremes {
+    lowest: f64,
+    highest: f64,
+}
+
+impl CellSummary for Extremes {
+    const EMPTY: Extremes = Extremes {
+        lowest: f64::INFINITY,
+        highest: f64::NEG_INFINITY,
+    };
+
+    fn of(value: f64) -> Extremes {
+        Extremes {
+            lowest: value,
+            highest: value,
+        }
+    }
+
+    fn with(self, other: Extremes) -> Extremes {
+        Extremes {
+            lowest: self.lowest.min(other.lowest),
+            highest: self.highest.max(other.highest),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Totals {
+    count: f64,
+    sum: f64,
+}
+
+impl CellSummary for Totals {
+    const EMPTY: Totals = Totals {
+        count: 0.0,
+        sum: 0.0,
+    };
+
+    fn of(value: f64) -> Totals {
+        Totals {
+            count: 1.0,
+            sum: value,
+        }
+    }
+
+    fn with(self, other: Totals) -> Totals {
+        Totals {
+            count: self.count + other.count,
+            sum: self.sum + other.sum,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Deviations {
+    count: f64,
+    mean: f64,
+    squares: f64,
+}
+
+impl CellSummary for Deviations {
+    const EMPTY: Deviations = Deviations {
+        count: 0.0,
+        mean: 0.0,
+        squares: 0.0,
+    };
+
+    fn of(value: f64) -> Deviations {
+        Deviations {
+            count: 1.0,
+            mean: value,
+            // inf * 0.0 is nan, the std of a window with an infinite value
+            squares: value * 0.0,
+        }
+    }
+
+    fn with(self, other: Deviations) -> Deviations {
+        let count = self.count + other.count;
+        if count == 0.0 {
+            return self;
+        }
+        // f64 has no digits left for a deviation of 1 cm in a sum of squared heights, so squared deviations are added
+        let difference = other.mean - self.mean;
+        let share = other.count / count;
+        Deviations {
+            count,
+            mean: self.mean + difference * share,
+            squares: self.squares + other.squares + difference * difference * self.count * share,
+        }
+    }
+}
+
+fn combine_each<S: CellSummary>(summaries: &mut [S], others: &[S]) {
+    for (summary, other) in summaries.iter_mut().zip(others) {
+        *summary = summary.with(*other);
+    }
+}
+
+fn combined_windows<S: CellSummary>(
+    raster: &Raster,
+    half_widths: &[usize],
+    statistic: impl Fn(S) -> f64,
+) -> Raster {
+    let (width, height) = (raster.width(), raster.height());
+    let radius = half_widths.len() / 2;
+    let mut windows = vec![S::EMPTY; width * height];
+    for row in 0..height {
+        let cells: Vec<S> = raster.data()[row * width..][..width]
+            .iter()
+            .map(|&value| match raster.is_nodata(value) {
+                true => S::EMPTY,
+                false => S::of(value),
+            })
+            .collect();
+        let mut spans = cells.clone();
+        for half_width in 0..=radius {
+            if (1..width).contains(&half_width) {
+                combine_each(&mut spans, &cells[half_width..]);
+                combine_each(&mut spans[half_width..], &cells);
             }
-            sample.clear();
-            sample.extend(window_cells(raster, &offsets, row, col).map(|(_, value)| value));
-            if !sample.is_empty() {
-                result.set(row, col, summarize(&mut sample, stat));
+            for window_row in row.saturating_sub(radius)..height.min(row + radius + 1) {
+                if half_widths[window_row + radius - row] == half_width {
+                    combine_each(&mut windows[window_row * width..][..width], &spans);
+                }
             }
+        }
+    }
+    let mut result = raster.clone();
+    for (cell, window) in result.data_mut().iter_mut().zip(windows) {
+        *cell = match raster.is_nodata(*cell) {
+            true => raster.nodata,
+            false => statistic(window),
+        };
+    }
+    result
+}
+
+trait RankedWindow {
+    const EQUAL_VALUES_SHARE_A_RANK: bool;
+    fn with_ranks(ranks: usize) -> Self;
+    fn add(&mut self, rank: usize);
+    fn remove(&mut self, rank: usize);
+    fn statistic(&mut self, value_of_rank: &[f64]) -> f64;
+}
+
+struct RankSet {
+    words: Vec<u64>,
+    count: usize,
+    word: usize,
+    count_before_word: usize,
+}
+
+impl RankSet {
+    fn nth_rank(&mut self, position: usize) -> usize {
+        while self.count_before_word > position {
+            self.word -= 1;
+            self.count_before_word -= self.words[self.word].count_ones() as usize;
+        }
+        loop {
+            let count_after_word =
+                self.count_before_word + self.words[self.word].count_ones() as usize;
+            if count_after_word > position {
+                break;
+            }
+            self.count_before_word = count_after_word;
+            self.word += 1;
+        }
+        let mut bits = self.words[self.word];
+        for _ in self.count_before_word..position {
+            bits &= bits - 1;
+        }
+        self.word * 64 + bits.trailing_zeros() as usize
+    }
+}
+
+impl RankedWindow for RankSet {
+    const EQUAL_VALUES_SHARE_A_RANK: bool = false;
+
+    fn with_ranks(ranks: usize) -> RankSet {
+        RankSet {
+            words: vec![0; ranks.div_ceil(64)],
+            count: 0,
+            word: 0,
+            count_before_word: 0,
+        }
+    }
+
+    fn add(&mut self, rank: usize) {
+        self.words[rank / 64] |= 1 << (rank % 64);
+        self.count += 1;
+        self.count_before_word += usize::from(rank / 64 < self.word);
+    }
+
+    fn remove(&mut self, rank: usize) {
+        self.words[rank / 64] &= !(1 << (rank % 64));
+        self.count -= 1;
+        self.count_before_word -= usize::from(rank / 64 < self.word);
+    }
+
+    fn statistic(&mut self, value_of_rank: &[f64]) -> f64 {
+        let middle = self.count / 2;
+        if self.count.is_multiple_of(2) {
+            let below = value_of_rank[self.nth_rank(middle - 1)];
+            (below + value_of_rank[self.nth_rank(middle)]) / 2.0
+        } else {
+            value_of_rank[self.nth_rank(middle)]
+        }
+    }
+}
+
+struct RankCounts {
+    largest_count_below: Vec<u32>,
+    first_leaf: usize,
+}
+
+impl RankCounts {
+    fn set_count(&mut self, rank: usize, count: u32) {
+        let mut node = self.first_leaf + rank;
+        let mut largest = count;
+        while self.largest_count_below[node] != largest {
+            self.largest_count_below[node] = largest;
+            if node == 1 {
+                return;
+            }
+            largest = largest.max(self.largest_count_below[node ^ 1]);
+            node /= 2;
+        }
+    }
+}
+
+impl RankedWindow for RankCounts {
+    const EQUAL_VALUES_SHARE_A_RANK: bool = true;
+
+    fn with_ranks(ranks: usize) -> RankCounts {
+        let first_leaf = ranks.next_power_of_two();
+        RankCounts {
+            largest_count_below: vec![0; 2 * first_leaf],
+            first_leaf,
+        }
+    }
+
+    fn add(&mut self, rank: usize) {
+        self.set_count(rank, self.largest_count_below[self.first_leaf + rank] + 1);
+    }
+
+    fn remove(&mut self, rank: usize) {
+        self.set_count(rank, self.largest_count_below[self.first_leaf + rank] - 1);
+    }
+
+    fn statistic(&mut self, value_of_rank: &[f64]) -> f64 {
+        let mut node = 1;
+        while node < self.first_leaf {
+            node *= 2;
+            if self.largest_count_below[node] != self.largest_count_below[1] {
+                node += 1;
+            }
+        }
+        value_of_rank[node - self.first_leaf]
+    }
+}
+
+fn ranked_windows<W: RankedWindow>(raster: &Raster, half_widths: &[usize]) -> Raster {
+    // blocks of 32 and 64 cells a side took from 20 % less to 45 % more time at radius 1 to 50
+    const SMALLEST_BLOCK_SIDE: usize = 128;
+    let (width, height) = (raster.width(), raster.height());
+    let block_side = half_widths.len().max(SMALLEST_BLOCK_SIDE);
+    let mut result = Raster::new(width, height, raster.cell_size, raster.nodata);
+    for first_row in (0..height).step_by(block_side) {
+        for first_column in (0..width).step_by(block_side) {
+            let rows = first_row..height.min(first_row + block_side);
+            let columns = first_column..width.min(first_column + block_side);
+            rank_windows_of_block::<W>(raster, half_widths, rows, columns, &mut result);
         }
     }
     result
 }
 
-pub(crate) fn window_cells<'a>(
-    raster: &'a Raster,
-    offsets: &'a [(isize, isize)],
-    row: usize,
-    col: usize,
-) -> impl Iterator<Item = ((isize, isize), f64)> + 'a {
-    offsets.iter().filter_map(move |&(rows, cols)| {
-        let value = raster.get(row.checked_add_signed(rows)?, col.checked_add_signed(cols)?)?;
-        (!raster.is_nodata(value)).then_some(((rows, cols), value))
-    })
-}
+fn rank_windows_of_block<W: RankedWindow>(
+    raster: &Raster,
+    half_widths: &[usize],
+    rows: Range<usize>,
+    columns: Range<usize>,
+    result: &mut Raster,
+) {
+    let radius = half_widths.len() / 2;
+    let width = raster.width();
+    let read_rows = rows.start.saturating_sub(radius)..raster.height().min(rows.end + radius);
+    let read_columns = columns.start.saturating_sub(radius)..width.min(columns.end + radius);
 
-pub(crate) fn window_offsets(radius: usize, shape: Neighborhood) -> Vec<(isize, isize)> {
-    let r = radius as isize;
-    let mut offsets = Vec::new();
-    for dr in -r..=r {
-        for dc in -r..=r {
-            if shape == Neighborhood::Circle && dr * dr + dc * dc > r * r {
+    let mut sorted: Vec<(f64, usize)> = read_rows
+        .clone()
+        .flat_map(|row| &raster.data()[row * width..][read_columns.clone()])
+        .enumerate()
+        .filter(|(_, value)| !raster.is_nodata(**value))
+        .map(|(cell, value)| (*value, cell))
+        .collect();
+    sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut value_of_rank: Vec<f64> = Vec::with_capacity(sorted.len());
+    let mut ranks: Vec<Option<u32>> = vec![None; read_rows.len() * read_columns.len()];
+    for (value, cell) in sorted {
+        if !(W::EQUAL_VALUES_SHARE_A_RANK && value_of_rank.last() == Some(&value)) {
+            value_of_rank.push(value);
+        }
+        ranks[cell] = Some((value_of_rank.len() - 1) as u32);
+    }
+
+    for row in rows {
+        let mut window = W::with_ranks(value_of_rank.len());
+        let window_rows: Vec<(&[Option<u32>], usize)> = (row.saturating_sub(radius)
+            ..raster.height().min(row + radius + 1))
+            .map(|window_row| {
+                let start = (window_row - read_rows.start) * read_columns.len();
+                (
+                    &ranks[start..][..read_columns.len()],
+                    half_widths[window_row + radius - row],
+                )
+            })
+            .collect();
+        for column_and_radius in read_columns.start..columns.end + radius {
+            let step = column_and_radius - read_columns.start;
+            for (ranks, half_width) in &window_rows {
+                let entering = (step + half_width).checked_sub(radius);
+                if let Some(&Some(rank)) = entering.and_then(|column| ranks.get(column)) {
+                    window.add(rank as usize);
+                }
+                let leaving = step.checked_sub(radius + half_width + 1);
+                if let Some(&Some(rank)) = leaving.and_then(|column| ranks.get(column)) {
+                    window.remove(rank as usize);
+                }
+            }
+            if column_and_radius < columns.start + radius {
                 continue;
             }
-            offsets.push((dr, dc));
+            let cell = row * width + column_and_radius - radius;
+            if !raster.is_nodata(raster.data()[cell]) {
+                result.data_mut()[cell] = window.statistic(&value_of_rank);
+            }
         }
     }
-    offsets
-}
-
-/// Sorts `sample` in place for the order statistics.
-fn summarize(sample: &mut [f64], stat: FocalStat) -> f64 {
-    match stat {
-        FocalStat::Min => sample.iter().copied().fold(f64::INFINITY, f64::min),
-        FocalStat::Max => sample.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-        FocalStat::Sum => sample.iter().sum(),
-        FocalStat::Mean => sample.iter().sum::<f64>() / sample.len() as f64,
-        FocalStat::Std => {
-            let mean = sample.iter().sum::<f64>() / sample.len() as f64;
-            let var =
-                sample.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / sample.len() as f64;
-            var.sqrt()
-        }
-        FocalStat::Range => {
-            let min = sample.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = sample.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            max - min
-        }
-        FocalStat::Median => {
-            sample.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            median_of_sorted(sample)
-        }
-        FocalStat::Majority => {
-            sample.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            majority_of_sorted(sample)
-        }
-    }
-}
-
-pub(crate) fn median_of_sorted(sorted: &[f64]) -> f64 {
-    let mid = sorted.len() / 2;
-    if sorted.len().is_multiple_of(2) {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
-    } else {
-        sorted[mid]
-    }
-}
-
-/// The most frequent value, the smallest of them on a tie so the result does
-/// not depend on iteration order.
-fn majority_of_sorted(sorted: &[f64]) -> f64 {
-    let mut best = sorted[0];
-    let mut best_count = 0;
-    let mut current = sorted[0];
-    let mut count = 0;
-    for &v in sorted {
-        if v == current {
-            count += 1;
-        } else {
-            current = v;
-            count = 1;
-        }
-        if count > best_count {
-            best_count = count;
-            best = current;
-        }
-    }
-    best
 }
 
 #[cfg(test)]
@@ -222,5 +489,145 @@ mod tests {
         let out = focal_stats(&src, 1, Neighborhood::Square, FocalStat::Std);
 
         assert_eq!(out.get(1, 1).unwrap(), 0.0);
+    }
+
+    fn varied_raster(width: usize, height: usize) -> Raster {
+        let cells = (0..width * height)
+            .map(|cell| match cell * 7919 % 101 {
+                0..15 => NODATA,
+                15..20 => f64::NAN,
+                spread => (spread % 23) as f64 * 0.1 + (cell % width / 9) as f64,
+            })
+            .collect();
+        raster(width, height, cells)
+    }
+
+    const EVERY_STAT: [FocalStat; 8] = [
+        FocalStat::Min,
+        FocalStat::Max,
+        FocalStat::Mean,
+        FocalStat::Sum,
+        FocalStat::Std,
+        FocalStat::Median,
+        FocalStat::Majority,
+        FocalStat::Range,
+    ];
+
+    fn stat_of_sorted(cells: &[f64], stat: FocalStat) -> f64 {
+        let count = cells.len();
+        let sum: f64 = cells.iter().sum();
+        let mean = sum / count as f64;
+        let times = |value: f64| cells.iter().filter(|cell| **cell == value).count();
+        match stat {
+            FocalStat::Min => cells[0],
+            FocalStat::Max => cells[count - 1],
+            FocalStat::Range => cells[count - 1] - cells[0],
+            FocalStat::Sum => sum,
+            FocalStat::Mean => mean,
+            FocalStat::Std => {
+                (cells.iter().map(|cell| (cell - mean).powi(2)).sum::<f64>() / count as f64).sqrt()
+            }
+            FocalStat::Median => (cells[(count - 1) / 2] + cells[count / 2]) / 2.0,
+            FocalStat::Majority => cells
+                .iter()
+                .copied()
+                .rev()
+                .max_by_key(|value| times(*value))
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn every_statistic_is_that_of_the_valid_cells_in_the_window() {
+        // blocks of the ranked statistics are 128 cells a side
+        for (width, height, radii) in [(140, 9, 1..4), (12, 135, 5..7), (5, 4, 6..7)] {
+            let src = varied_raster(width, height);
+            for radius in radii {
+                for shape in [Neighborhood::Square, Neighborhood::Circle] {
+                    let windows: Vec<Vec<f64>> = (0..width * height)
+                        .map(|cell| {
+                            let in_window = |other: &usize| {
+                                let rows = (other / width).abs_diff(cell / width);
+                                let columns = (other % width).abs_diff(cell % width);
+                                match shape {
+                                    Neighborhood::Square => rows.max(columns) <= radius,
+                                    Neighborhood::Circle => {
+                                        rows * rows + columns * columns <= radius * radius
+                                    }
+                                }
+                            };
+                            let mut cells: Vec<f64> = (0..width * height)
+                                .filter(in_window)
+                                .map(|other| src.data()[other])
+                                .filter(|value| !src.is_nodata(*value))
+                                .collect();
+                            cells.sort_by(f64::total_cmp);
+                            cells
+                        })
+                        .collect();
+                    for stat in EVERY_STAT {
+                        let out = focal_stats(&src, radius, shape, stat);
+                        for (cell, window) in windows.iter().enumerate() {
+                            let got = out.data()[cell];
+                            if src.is_nodata(src.data()[cell]) {
+                                assert_eq!(got, NODATA);
+                                continue;
+                            }
+                            let expected = stat_of_sorted(window, stat);
+                            assert!(
+                                (got - expected).abs() <= 1e-10,
+                                "{stat:?} {shape:?} radius {radius} cell {cell}: {got}, expected {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_does_not_depend_on_where_the_raster_starts() {
+        const RADIUS: usize = 3;
+        let whole = varied_raster(150, 40);
+        let (left, top, width, height) = (14, 5, 131, 20);
+        let part = (top..top + height)
+            .flat_map(|row| whole.data()[row * 150 + left..][..width].to_vec())
+            .collect();
+        let part = raster(width, height, part);
+        for stat in EVERY_STAT {
+            let of_whole = focal_stats(&whole, RADIUS, Neighborhood::Square, stat);
+            let of_part = focal_stats(&part, RADIUS, Neighborhood::Square, stat);
+            for row in RADIUS..height - RADIUS {
+                for col in RADIUS..width - RADIUS {
+                    let (got, expected) =
+                        (of_part.get(row, col), of_whole.get(row + top, col + left));
+                    assert_eq!(
+                        got.map(f64::to_bits),
+                        expected.map(f64::to_bits),
+                        "{stat:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_large_value_has_no_effect_past_its_windows() {
+        let mut cells = vec![0.1; 40];
+        cells[3] = 1e17;
+        let src = raster(40, 1, cells);
+        let mean = focal_stats(&src, 1, Neighborhood::Square, FocalStat::Mean);
+        let std = focal_stats(&src, 1, Neighborhood::Square, FocalStat::Std);
+        for col in 5..40 {
+            assert!((mean.get(0, col).unwrap() - 0.1).abs() < 1e-15);
+            assert_eq!(std.get(0, col), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn std_keeps_small_deviations_of_large_heights() {
+        let src = raster(4, 1, vec![1e9, 1e9 + 0.5, 1e9, 1e9 + 0.5]);
+        let out = focal_stats(&src, 3, Neighborhood::Square, FocalStat::Std);
+        assert!(out.data().iter().all(|std| (std - 0.25).abs() < 1e-6));
     }
 }

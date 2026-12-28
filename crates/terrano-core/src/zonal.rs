@@ -2,7 +2,6 @@
 //! carries a label per cell, whatever a reclass or a rasterized polygon set
 //! put there, and every distinct label becomes one row.
 
-use crate::focal::median_of_sorted;
 use crate::{Error, Raster};
 use std::collections::HashMap;
 
@@ -59,6 +58,11 @@ pub fn zonal_stats(values: &Raster, zones: &Raster) -> Result<Vec<ZoneStats>, Er
             let count = sample.len();
             let sum: f64 = sample.iter().sum();
             let mean = sum / count as f64;
+            let middle = count / 2;
+            let median = match count.is_multiple_of(2) {
+                true => (sample[middle - 1] + sample[middle]) / 2.0,
+                false => sample[middle],
+            };
             let var = sample.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / count as f64;
             ZoneStats {
                 zone,
@@ -68,7 +72,7 @@ pub fn zonal_stats(values: &Raster, zones: &Raster) -> Result<Vec<ZoneStats>, Er
                 mean,
                 sum,
                 std: var.sqrt(),
-                median: median_of_sorted(&sample),
+                median,
             }
         })
         .collect();
