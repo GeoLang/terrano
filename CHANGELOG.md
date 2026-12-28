@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-28: `TrendTest`, `departure_of` and `season_of` compute the trend with its significance, the unusual year and the growing season of one cell.
 - 2026-12-28: `nearest_stream`, `basin_above` and `basin_relief` give the basin above a point with its longest flow path, slope and height curve. `curve_number_runoff_mm`, `kirpich_minutes` and `watershed_lag_minutes` are the NRCS curve number method and two times of concentration.
 - 2026-12-27: `sun_on_slopes` gives the cosine of the angle between the sun and each slope of a DEM, and the cells without direct light, for one position of the sun.
 - 2026-12-27: `flood_depth` gives the water depth of the cells below a level that are connected to given cells, and `height_above_drainage` each cell's height above the stream cell its flow reaches.
@@ -46,6 +47,7 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
+- 2026-12-28: `RasterStack::linear_trend`, `anomaly_zscore` and `phenology`, which gave no significance and wrong season dates.
 - 2026-12-09: the `netcdf` module. geoplumb reads NetCDF through netcdf-reader, and nothing else called it.
 
 ### Added
