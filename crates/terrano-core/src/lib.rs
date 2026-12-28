@@ -25,6 +25,7 @@ mod polygonize;
 mod raster;
 mod rasterize;
 mod runoff;
+mod series;
 mod solar;
 mod storm_runoff;
 mod terrain;
@@ -67,6 +68,10 @@ pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;
 pub use runoff::{Runoff, Storm, estimated_runoff_cell_steps, runoff};
+pub use series::{
+    Departure, FEWEST_VALUES_BEFORE, FEWEST_VALUES_OF_A_TREND, Season, SeasonLimits, SeriesTrend,
+    TrendTest, departure_of, season_of,
+};
 pub use solar::{
     CellOnEarth, ClearSky, DailySun, GroundOffset, SunOnSlopes, SunPosition, daily_sun,
     sun_on_slopes,
@@ -76,9 +81,7 @@ pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,
 };
-pub use timeseries::{
-    ChangeResult, CompositeMethod, GapFill, GapFilled, PhenologyMetrics, RasterStack, TrendResult,
-};
+pub use timeseries::{ChangeResult, CompositeMethod, GapFill, GapFilled, RasterStack};
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
 pub use watershed::{stream_order, watershed};
 pub use zonal::{ZoneStats, zonal_stats};

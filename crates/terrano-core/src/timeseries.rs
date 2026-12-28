@@ -3,9 +3,6 @@
 //! Provides Earth Observation workflows including:
 //! - Temporal compositing (mean, median, max NDVI)
 //! - Change detection (differencing, thresholding)
-//! - Trend analysis (linear regression per pixel)
-//! - Anomaly detection (z-score deviation from historical mean)
-//! - Phenology extraction (season start/end from vegetation indices)
 //! - Gap filling (cells without a value on one date, from the dates around it)
 
 use std::borrow::Borrow;
@@ -31,17 +28,6 @@ pub enum CompositeMethod {
     StdDev,
 }
 
-/// Result of per-pixel linear trend analysis.
-#[derive(Debug, Clone)]
-pub struct TrendResult {
-    /// Slope of the linear fit (units per time unit).
-    pub slope: Raster,
-    /// Intercept of the linear fit.
-    pub intercept: Raster,
-    /// R² coefficient of determination.
-    pub r_squared: Raster,
-}
-
 /// Change detection result.
 #[derive(Debug, Clone)]
 pub struct ChangeResult {
@@ -49,19 +35,6 @@ pub struct ChangeResult {
     pub magnitude: Raster,
     /// Binary mask: 1.0 where change exceeds threshold.
     pub change_mask: Raster,
-}
-
-/// Phenology metrics extracted from a vegetation index time series.
-#[derive(Debug, Clone)]
-pub struct PhenologyMetrics {
-    /// Day (timestamp value) of season start (green-up).
-    pub start_of_season: Raster,
-    /// Day (timestamp value) of peak greenness.
-    pub peak: Raster,
-    /// Day (timestamp value) of season end (senescence).
-    pub end_of_season: Raster,
-    /// Maximum value during the growing season.
-    pub max_value: Raster,
 }
 
 impl RasterStack {
@@ -138,70 +111,6 @@ impl RasterStack {
         Raster::from_vec(w, h, out, self.layers[0].cell_size, nodata).unwrap()
     }
 
-    /// Per-pixel linear trend over time.
-    pub fn linear_trend(&self) -> TrendResult {
-        let w = self.layers[0].width();
-        let h = self.layers[0].height();
-        let nodata = self.layers[0].nodata;
-        let n = w * h;
-
-        let mut slopes = vec![nodata; n];
-        let mut intercepts = vec![nodata; n];
-        let mut r_squareds = vec![nodata; n];
-
-        for i in 0..n {
-            let pairs: Vec<(f64, f64)> = self
-                .timestamps
-                .iter()
-                .zip(self.layers.iter())
-                .map(|(&t, r)| (t, r.data()[i]))
-                .filter(|&(_, v)| v != nodata && !v.is_nan())
-                .collect();
-
-            if pairs.len() < 2 {
-                continue;
-            }
-
-            let count = pairs.len() as f64;
-            let sum_x: f64 = pairs.iter().map(|(x, _)| x).sum();
-            let sum_y: f64 = pairs.iter().map(|(_, y)| y).sum();
-            let sum_xy: f64 = pairs.iter().map(|(x, y)| x * y).sum();
-            let sum_x2: f64 = pairs.iter().map(|(x, _)| x * x).sum();
-
-            let denom = count * sum_x2 - sum_x * sum_x;
-            if denom.abs() < 1e-15 {
-                continue;
-            }
-
-            let slope = (count * sum_xy - sum_x * sum_y) / denom;
-            let intercept = (sum_y - slope * sum_x) / count;
-
-            let mean_y = sum_y / count;
-            let ss_tot: f64 = pairs.iter().map(|(_, y)| (y - mean_y).powi(2)).sum();
-            let ss_res: f64 = pairs
-                .iter()
-                .map(|(x, y)| (y - (slope * x + intercept)).powi(2))
-                .sum();
-
-            let r2 = if ss_tot > 0.0 {
-                1.0 - ss_res / ss_tot
-            } else {
-                0.0
-            };
-
-            slopes[i] = slope;
-            intercepts[i] = intercept;
-            r_squareds[i] = r2;
-        }
-
-        let cs = self.layers[0].cell_size;
-        TrendResult {
-            slope: Raster::from_vec(w, h, slopes, cs, nodata).unwrap(),
-            intercept: Raster::from_vec(w, h, intercepts, cs, nodata).unwrap(),
-            r_squared: Raster::from_vec(w, h, r_squareds, cs, nodata).unwrap(),
-        }
-    }
-
     /// Change detection between first and last layer in the stack.
     pub fn change_detection(&self, threshold: f64) -> ChangeResult {
         let first = &self.layers[0];
@@ -229,127 +138,6 @@ impl RasterStack {
         ChangeResult {
             magnitude: Raster::from_vec(w, h, magnitude, first.cell_size, nodata).unwrap(),
             change_mask: Raster::from_vec(w, h, mask, first.cell_size, nodata).unwrap(),
-        }
-    }
-
-    /// Anomaly detection: z-score of the last observation vs historical mean/stddev.
-    pub fn anomaly_zscore(&self) -> Raster {
-        let w = self.layers[0].width();
-        let h = self.layers[0].height();
-        let nodata = self.layers[0].nodata;
-        let n = w * h;
-        let mut out = vec![nodata; n];
-
-        if self.layers.len() < 3 {
-            return Raster::from_vec(w, h, out, self.layers[0].cell_size, nodata).unwrap();
-        }
-
-        // Use all layers except the last as historical baseline
-        let baseline = &self.layers[..self.layers.len() - 1];
-        let current = self.layers.last().unwrap();
-
-        for (i, cell) in out.iter_mut().enumerate() {
-            let values: Vec<f64> = baseline
-                .iter()
-                .map(|r| r.data()[i])
-                .filter(|&v| v != nodata && !v.is_nan())
-                .collect();
-
-            let cv = current.data()[i];
-            if values.len() < 2 || cv == nodata || cv.is_nan() {
-                continue;
-            }
-
-            let mean = values.iter().sum::<f64>() / values.len() as f64;
-            let std = (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
-                / values.len() as f64)
-                .sqrt();
-
-            if std > 1e-10 {
-                *cell = (cv - mean) / std;
-            } else {
-                *cell = 0.0;
-            }
-        }
-
-        Raster::from_vec(w, h, out, self.layers[0].cell_size, nodata).unwrap()
-    }
-
-    /// Extract phenology metrics from a vegetation index time series.
-    ///
-    /// Uses a threshold-based approach: season starts when value exceeds
-    /// `threshold_fraction` of the amplitude, and ends when it drops below.
-    pub fn phenology(&self, threshold_fraction: f64) -> PhenologyMetrics {
-        let w = self.layers[0].width();
-        let h = self.layers[0].height();
-        let nodata = self.layers[0].nodata;
-        let n = w * h;
-
-        let mut sos = vec![nodata; n];
-        let mut peak = vec![nodata; n];
-        let mut eos = vec![nodata; n];
-        let mut max_val = vec![nodata; n];
-
-        for i in 0..n {
-            let series: Vec<(f64, f64)> = self
-                .timestamps
-                .iter()
-                .zip(self.layers.iter())
-                .map(|(&t, r)| (t, r.data()[i]))
-                .filter(|&(_, v)| v != nodata && !v.is_nan())
-                .collect();
-
-            if series.len() < 3 {
-                continue;
-            }
-
-            let min_v = series.iter().map(|(_, v)| *v).fold(f64::INFINITY, f64::min);
-            let max_v = series
-                .iter()
-                .map(|(_, v)| *v)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let amplitude = max_v - min_v;
-
-            if amplitude < 1e-10 {
-                continue;
-            }
-
-            let threshold = min_v + amplitude * threshold_fraction;
-
-            // Find peak
-            let peak_idx = series
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(idx, _)| idx)
-                .unwrap();
-
-            peak[i] = series[peak_idx].0;
-            max_val[i] = series[peak_idx].1;
-
-            // SOS: first crossing above threshold before peak
-            for entry in series.iter().take(peak_idx) {
-                if entry.1 >= threshold {
-                    sos[i] = entry.0;
-                    break;
-                }
-            }
-
-            // EOS: first crossing below threshold after peak
-            for entry in series.iter().skip(peak_idx + 1) {
-                if entry.1 < threshold {
-                    eos[i] = entry.0;
-                    break;
-                }
-            }
-        }
-
-        let cs = self.layers[0].cell_size;
-        PhenologyMetrics {
-            start_of_season: Raster::from_vec(w, h, sos, cs, nodata).unwrap(),
-            peak: Raster::from_vec(w, h, peak, cs, nodata).unwrap(),
-            end_of_season: Raster::from_vec(w, h, eos, cs, nodata).unwrap(),
-            max_value: Raster::from_vec(w, h, max_val, cs, nodata).unwrap(),
         }
     }
 
@@ -617,41 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn linear_trend_positive() {
-        let stack = RasterStack::new(
-            vec![
-                make_raster(vec![0.0]),
-                make_raster(vec![1.0]),
-                make_raster(vec![2.0]),
-                make_raster(vec![3.0]),
-            ],
-            vec![0.0, 1.0, 2.0, 3.0],
-        )
-        .unwrap();
-
-        let trend = stack.linear_trend();
-        assert!((trend.slope.data()[0] - 1.0).abs() < 1e-10);
-        assert!((trend.intercept.data()[0]).abs() < 1e-10);
-        assert!((trend.r_squared.data()[0] - 1.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn linear_trend_flat() {
-        let stack = RasterStack::new(
-            vec![
-                make_raster(vec![5.0]),
-                make_raster(vec![5.0]),
-                make_raster(vec![5.0]),
-            ],
-            vec![0.0, 1.0, 2.0],
-        )
-        .unwrap();
-
-        let trend = stack.linear_trend();
-        assert!((trend.slope.data()[0]).abs() < 1e-10);
-    }
-
-    #[test]
     fn change_detection_above_threshold() {
         let stack = RasterStack::new(
             vec![
@@ -666,50 +419,6 @@ mod tests {
         assert!((change.magnitude.data()[0] - 3.0).abs() < 1e-10);
         assert!((change.change_mask.data()[0] - 1.0).abs() < 1e-10); // exceeds threshold
         assert!((change.change_mask.data()[1]).abs() < 1e-10); // below threshold
-    }
-
-    #[test]
-    fn anomaly_zscore_high() {
-        // Historical: 1,2,3,4 -> mean=2.5, std≈1.12
-        // Current: 10 -> z ≈ (10-2.5)/1.12 ≈ 6.7
-        let stack = RasterStack::new(
-            vec![
-                make_raster(vec![1.0]),
-                make_raster(vec![2.0]),
-                make_raster(vec![3.0]),
-                make_raster(vec![4.0]),
-                make_raster(vec![10.0]), // anomaly
-            ],
-            vec![0.0, 1.0, 2.0, 3.0, 4.0],
-        )
-        .unwrap();
-
-        let zscore = stack.anomaly_zscore();
-        assert!(zscore.data()[0] > 5.0); // clearly anomalous
-    }
-
-    #[test]
-    fn phenology_basic() {
-        // Simulates a vegetation growth cycle
-        let stack = RasterStack::new(
-            vec![
-                make_raster(vec![0.1]), // winter
-                make_raster(vec![0.3]), // early spring
-                make_raster(vec![0.7]), // late spring
-                make_raster(vec![0.9]), // summer peak
-                make_raster(vec![0.6]), // early fall
-                make_raster(vec![0.2]), // late fall
-            ],
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-        )
-        .unwrap();
-
-        let pheno = stack.phenology(0.3);
-        // Peak should be at timestamp 4.0
-        assert!((pheno.peak.data()[0] - 4.0).abs() < 1e-10);
-        // SOS should be at timestamp 2.0 (first > 0.1 + 0.8*0.3 = 0.34)
-        assert!((pheno.start_of_season.data()[0] - 3.0).abs() < 1e-10);
-        assert!((pheno.max_value.data()[0] - 0.9).abs() < 1e-10);
     }
 
     #[test]
