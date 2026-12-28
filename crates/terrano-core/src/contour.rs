@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::Raster;
 
 /// A contour line (connected polyline at a single elevation).
@@ -58,7 +60,7 @@ impl ContourVertex {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct ContourSegment {
     start: ContourVertex,
     end: ContourVertex,
@@ -188,76 +190,76 @@ fn lerp_edge(v1: f64, v2: f64, level: f64) -> f64 {
     }
 }
 
-/// Connect individual segments into polylines.
+struct SegmentLinker {
+    segments: Vec<ContourSegment>,
+    used: Vec<bool>,
+    segments_at_cell: HashMap<(usize, usize), Vec<usize>>,
+}
+
+impl SegmentLinker {
+    fn new(segments: Vec<ContourSegment>) -> SegmentLinker {
+        let mut segments_at_cell: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        for (index, segment) in segments.iter().enumerate() {
+            for vertex in [segment.start, segment.end] {
+                segments_at_cell
+                    .entry((vertex.row, vertex.col))
+                    .or_default()
+                    .push(index);
+            }
+        }
+        SegmentLinker {
+            used: vec![false; segments.len()],
+            segments,
+            segments_at_cell,
+        }
+    }
+
+    fn vertices_beyond(&mut self, mut tip: ContourVertex) -> Vec<ContourVertex> {
+        let mut vertices = Vec::new();
+        while let Some(index) = self.first_unused_at(tip) {
+            self.used[index] = true;
+            let segment = &self.segments[index];
+            tip = if segment.start == tip {
+                segment.end
+            } else {
+                segment.start
+            };
+            vertices.push(tip);
+        }
+        vertices
+    }
+
+    fn first_unused_at(&self, vertex: ContourVertex) -> Option<usize> {
+        self.segments_at_cell[&(vertex.row, vertex.col)]
+            .iter()
+            .copied()
+            .find(|&index| {
+                let segment = &self.segments[index];
+                !self.used[index] && (segment.start == vertex || segment.end == vertex)
+            })
+    }
+}
+
 fn connect_segments(
     segments: Vec<ContourSegment>,
     level: f64,
     level_index: i64,
 ) -> Vec<ContourLine> {
-    if segments.is_empty() {
-        return Vec::new();
-    }
-
-    let mut used = vec![false; segments.len()];
+    let mut linker = SegmentLinker::new(segments);
     let mut lines = Vec::new();
 
-    for start_idx in 0..segments.len() {
-        if used[start_idx] {
+    for first in 0..linker.segments.len() {
+        if linker.used[first] {
             continue;
         }
-        used[start_idx] = true;
+        linker.used[first] = true;
 
-        let mut vertices = vec![segments[start_idx].start, segments[start_idx].end];
-
-        // Grow forward
-        loop {
-            let tail = *vertices.last().unwrap();
-            let mut found = false;
-            for i in 0..segments.len() {
-                if used[i] {
-                    continue;
-                }
-                if segments[i].start == tail {
-                    vertices.push(segments[i].end);
-                    used[i] = true;
-                    found = true;
-                    break;
-                } else if segments[i].end == tail {
-                    vertices.push(segments[i].start);
-                    used[i] = true;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                break;
-            }
-        }
-
-        // Grow backward
-        loop {
-            let head = vertices[0];
-            let mut found = false;
-            for i in 0..segments.len() {
-                if used[i] {
-                    continue;
-                }
-                if segments[i].end == head {
-                    vertices.insert(0, segments[i].start);
-                    used[i] = true;
-                    found = true;
-                    break;
-                } else if segments[i].start == head {
-                    vertices.insert(0, segments[i].end);
-                    used[i] = true;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                break;
-            }
-        }
+        let ContourSegment { start, end } = linker.segments[first];
+        let after = linker.vertices_beyond(end);
+        let mut vertices = linker.vertices_beyond(start);
+        vertices.reverse();
+        vertices.extend([start, end]);
+        vertices.extend(after);
 
         lines.push(ContourLine {
             level,
@@ -385,7 +387,6 @@ pub fn fill_sinks(dem: &Raster) -> Raster {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn test_contours_simple_slope() {
@@ -568,6 +569,43 @@ mod tests {
                 "{values:?} at level {level}"
             );
         }
+    }
+
+    #[test]
+    fn segments_join_into_one_ring_around_a_peak_and_one_line_that_grows_both_ways() {
+        let positions = |cols: usize, values: &[f64]| -> Vec<Vec<(f64, f64)>> {
+            let rows = values.len() / cols;
+            let dem = Raster::from_vec(cols, rows, values.to_vec(), 1.0, -9999.0).unwrap();
+            let lines = contours(&dem, 100.0, 5.0);
+            lines
+                .iter()
+                .map(|line| line.vertices.iter().map(|v| v.cell_position()).collect())
+                .collect()
+        };
+        #[rustfmt::skip]
+        let peak = [
+            0.0,  0.0, 0.0,
+            0.0, 10.0, 0.0,
+            0.0,  0.0, 0.0,
+        ];
+        let ring = [(1.0, 0.5), (0.5, 1.0), (1.0, 1.5), (1.5, 1.0), (1.0, 0.5)];
+        assert_eq!(positions(3, &peak), [ring]);
+
+        #[rustfmt::skip]
+        let spur = [
+            0.0,  0.0,  0.0, 0.0,
+            0.0, 10.0, 10.0, 0.0,
+            0.0, 10.0, 10.0, 0.0,
+        ];
+        let around_spur = [
+            (2.5, 2.0),
+            (2.5, 1.0),
+            (2.0, 0.5),
+            (1.0, 0.5),
+            (0.5, 1.0),
+            (0.5, 2.0),
+        ];
+        assert_eq!(positions(4, &spur), [around_spur]);
     }
 
     #[test]
