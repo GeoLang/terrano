@@ -34,7 +34,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- 2026-12-27: `contours` joins the segments of a level in a time that grows with their number and not with its square, so 512 x 512 cells of noise take 0.2 s where they took 53. The lines, their points, order and direction are the same.
+- 2026-12-27: `contours` joins the segments of a level in a time that grows with their number and not with its square, so 512 x 512 cells of noise take 0.2 s where they took 53. The lines, their points, order and direction are the same. The cells are gone over once and not once for each level, so one cell of -32768 in level ground no longer takes minutes at 1 m between lines.
 - 2026-12-27: `focal_stats` takes time by the window's side and not its area. On one ARM core a cell of a median of radius 50 takes 0.3 microseconds where it took 127, and one of a mean 0.04 where it took 16. `Min`, `Max`, `Range`, `Median` and `Majority` give the same values as before, `Mean`, `Sum` and `Std` differ by rounding only. A window's value is the same bit for bit in any raster that includes the whole window.
 - 2026-12-17: `TypedBand::to_raster` returns a `Result` and fails for 64 bit integer and complex bands, which do not fit f64 cells. `TypedBand::integer_nodata` is `declared_nodata`. It and `CogParams::nodata` are a `Nodata`, which is exact for 64 bit integers, and `From<f64>` makes one.
 - 2026-12-17: the horizontal predictor on cf64 samples is refused, as libtiff refuses it.

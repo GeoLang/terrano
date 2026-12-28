@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::Raster;
 
@@ -105,76 +105,83 @@ pub fn contours(dem: &Raster, interval: f64, base: f64) -> Vec<ContourLine> {
         return Vec::new();
     }
 
-    let mut result = Vec::new();
-    for level_index in first_index as i64..=last_index as i64 {
-        // running sums round differently in windows with different minima
-        let level = base + level_index as f64 * interval;
-        let segments = march_squares(dem, level);
-        result.extend(connect_segments(segments, level, level_index));
-    }
-
-    result
-}
-
-/// Marching squares: generate line segments for a single contour level.
-fn march_squares(dem: &Raster, level: f64) -> Vec<ContourSegment> {
-    let mut segments = Vec::new();
+    // running sums round differently in windows with different minima
+    let level_at = |level_index: i64| base + level_index as f64 * interval;
+    let mut segments_by_level: BTreeMap<i64, Vec<ContourSegment>> = BTreeMap::new();
 
     for row in 0..dem.height() - 1 {
         for col in 0..dem.width() - 1 {
-            // Get four corner values (TL, TR, BR, BL)
-            let tl = dem.get(row, col).unwrap();
-            let tr = dem.get(row, col + 1).unwrap();
-            let br = dem.get(row + 1, col + 1).unwrap();
-            let bl = dem.get(row + 1, col).unwrap();
-
-            if dem.is_nodata(tl) || dem.is_nodata(tr) || dem.is_nodata(br) || dem.is_nodata(bl) {
+            let corners = [
+                (row, col),
+                (row, col + 1),
+                (row + 1, col + 1),
+                (row + 1, col),
+            ]
+            .map(|(row, col)| dem.get(row, col).unwrap());
+            if corners.iter().any(|&corner| dem.is_nodata(corner)) {
                 continue;
             }
-
-            // Classify corners: 1 if above or at level, 0 if below
-            let case = ((tl >= level) as u8)
-                | (((tr >= level) as u8) << 1)
-                | (((br >= level) as u8) << 2)
-                | (((bl >= level) as u8) << 3);
-
-            if case == 0 || case == 15 {
-                continue; // Fully above or below
-            }
-
-            let top = ContourVertex::across(row, col, lerp_edge(tl, tr, level));
-            let right = ContourVertex::down(row, col + 1, lerp_edge(tr, br, level));
-            let bottom = ContourVertex::across(row + 1, col, lerp_edge(bl, br, level));
-            let left = ContourVertex::down(row, col, lerp_edge(tl, bl, level));
-
-            match case {
-                1 => segments.push(seg(left, top)),
-                2 => segments.push(seg(top, right)),
-                3 => segments.push(seg(left, right)),
-                4 => segments.push(seg(right, bottom)),
-                // gdal_contour pairs a saddle's top edge with its right, bottom with left
-                5 => {
-                    segments.push(seg(right, top));
-                    segments.push(seg(left, bottom));
+            let lowest = corners.into_iter().fold(f64::INFINITY, f64::min);
+            let highest = corners.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            // the division rounds, so a level on a corner can be one index further out
+            let first = (((lowest - base) / interval).ceil() - 1.0).max(first_index);
+            let last = (((highest - base) / interval).floor() + 1.0).min(last_index);
+            for level_index in first as i64..=last as i64 {
+                let segments = segments_in_square(row, col, corners, level_at(level_index));
+                if !segments.is_empty() {
+                    segments_by_level
+                        .entry(level_index)
+                        .or_default()
+                        .extend(segments);
                 }
-                6 => segments.push(seg(top, bottom)),
-                7 => segments.push(seg(left, bottom)),
-                8 => segments.push(seg(bottom, left)),
-                9 => segments.push(seg(bottom, top)),
-                10 => {
-                    segments.push(seg(top, right));
-                    segments.push(seg(bottom, left));
-                }
-                11 => segments.push(seg(bottom, right)),
-                12 => segments.push(seg(right, left)),
-                13 => segments.push(seg(right, top)),
-                14 => segments.push(seg(top, left)),
-                _ => {}
             }
         }
     }
 
-    segments
+    segments_by_level
+        .into_iter()
+        .flat_map(|(level_index, segments)| {
+            connect_segments(segments, level_at(level_index), level_index)
+        })
+        .collect()
+}
+
+fn segments_in_square(
+    row: usize,
+    col: usize,
+    [tl, tr, br, bl]: [f64; 4],
+    level: f64,
+) -> Vec<ContourSegment> {
+    // Classify corners: 1 if above or at level, 0 if below
+    let case = ((tl >= level) as u8)
+        | (((tr >= level) as u8) << 1)
+        | (((br >= level) as u8) << 2)
+        | (((bl >= level) as u8) << 3);
+
+    let top = ContourVertex::across(row, col, lerp_edge(tl, tr, level));
+    let right = ContourVertex::down(row, col + 1, lerp_edge(tr, br, level));
+    let bottom = ContourVertex::across(row + 1, col, lerp_edge(bl, br, level));
+    let left = ContourVertex::down(row, col, lerp_edge(tl, bl, level));
+
+    match case {
+        1 => vec![seg(left, top)],
+        2 => vec![seg(top, right)],
+        3 => vec![seg(left, right)],
+        4 => vec![seg(right, bottom)],
+        // gdal_contour pairs a saddle's top edge with its right, bottom with left
+        5 => vec![seg(right, top), seg(left, bottom)],
+        6 => vec![seg(top, bottom)],
+        7 => vec![seg(left, bottom)],
+        8 => vec![seg(bottom, left)],
+        9 => vec![seg(bottom, top)],
+        10 => vec![seg(top, right), seg(bottom, left)],
+        11 => vec![seg(bottom, right)],
+        12 => vec![seg(right, left)],
+        13 => vec![seg(right, top)],
+        14 => vec![seg(top, left)],
+        // all corners above or all below
+        _ => Vec::new(),
+    }
 }
 
 fn seg(start: ContourVertex, end: ContourVertex) -> ContourSegment {
@@ -606,6 +613,26 @@ mod tests {
             (0.5, 2.0),
         ];
         assert_eq!(positions(4, &spur), [around_spur]);
+    }
+
+    #[test]
+    fn a_peak_as_high_as_a_level_has_a_ring_at_it_beside_higher_ground() {
+        let (interval, base) = (0.1, 0.3);
+        for level_index in 1..40 {
+            let peak = base + level_index as f64 * interval;
+            let mut values = vec![base; 9 * 5];
+            values[2 * 9 + 2] = peak;
+            values[2 * 9 + 6] = 10.0;
+            let dem = Raster::from_vec(9, 5, values, 1.0, -9999.0).unwrap();
+            let levels_around_peak: Vec<i64> = contours(&dem, interval, base)
+                .iter()
+                .filter(|line| line.vertices.iter().all(|vertex| vertex.col <= 3))
+                .map(|line| line.level_index)
+                .filter(|&index| index > 0)
+                .collect();
+            let expected: Vec<i64> = (1..=level_index).collect();
+            assert_eq!(levels_around_peak, expected);
+        }
     }
 
     #[test]
