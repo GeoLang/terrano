@@ -1,4 +1,5 @@
 use crate::Raster;
+use crate::solar::EARTH_RADIUS_METRES;
 
 /// Cell value where the observer has line of sight to the ground.
 pub const VIEWSHED_VISIBLE: f64 = 1.0;
@@ -14,14 +15,18 @@ pub const VIEWSHED_HIDDEN: f64 = 0.0;
 /// elevation stay nodata, as does the whole raster when the observer cell has
 /// no elevation or lies outside the grid.
 ///
+/// The ground drops with distance by the curvature of the earth, less the 1/7
+/// by which air bends light back down, as in `gdal_viewshed`. Elevations and
+/// the raster's cell size are in metres.
+///
 /// Each ray is sampled once per row or column it crosses, whichever it spans
 /// more of, so the work is the cell count times the ray length.
 ///
 /// # Arguments
 /// * `dem` — elevation raster
 /// * `observer_row`, `observer_col` — the cell the observer stands on
-/// * `observer_height` — eye height above that cell's ground, in elevation units
-/// * `radius` — how far the observer looks, in the raster's coordinate units.
+/// * `observer_height` — eye height above that cell's ground, in metres
+/// * `radius` — how far the observer looks, in metres.
 ///   `f64::INFINITY` covers the whole raster.
 pub fn viewshed(
     dem: &Raster,
@@ -78,10 +83,9 @@ pub fn viewshed(
 /// Whether the ray from the eye to the cell `row_span, col_span` away clears
 /// the terrain between them.
 ///
-/// Angles are compared as rise over run in cell units, so `cell_size` cancels.
-/// A sample exactly on the line of sight grazes it rather than blocking it,
-/// which is what keeps a flat surface visible from an eye at ground level. A
-/// nodata sample obstructs nothing: there is no elevation there to block with.
+/// Angles are compared as rise over run in cell units. A sample exactly on the
+/// line of sight grazes it rather than blocking it. A nodata sample obstructs
+/// nothing: there is no elevation there to block with.
 fn has_line_of_sight(
     dem: &Raster,
     observer_row: usize,
@@ -91,8 +95,12 @@ fn has_line_of_sight(
     col_span: f64,
     target: f64,
 ) -> bool {
+    const REFRACTION: f64 = 1.0 / 7.0;
+    let drop_at_one_cell = (1.0 - REFRACTION) * dem.cell_size.powi(2) / (2.0 * EARTH_RADIUS_METRES);
+    let angle_to =
+        |elevation: f64, cells: f64| (elevation - drop_at_one_cell * cells * cells - eye) / cells;
     let length = row_span.hypot(col_span);
-    let target_angle = (target - eye) / length;
+    let target_angle = angle_to(target, length);
     let steps = row_span.abs().max(col_span.abs()) as usize;
     for step in 1..steps {
         let along = step as f64 / steps as f64;
@@ -104,7 +112,7 @@ fn has_line_of_sight(
         let Some(elevation) = elevation else {
             continue;
         };
-        if (elevation - eye) / (length * along) > target_angle {
+        if angle_to(elevation, length * along) > target_angle {
             return false;
         }
     }
@@ -240,6 +248,28 @@ mod tests {
             count_visible(&peak),
             count_visible(&foot)
         );
+    }
+
+    #[test]
+    fn the_sea_ends_at_the_horizon() {
+        let mut sea = Raster::from_vec(41, 1, vec![0.0; 41], 1000.0, NODATA).unwrap();
+        let seen = viewshed(&sea, 0, 0, 10.0, f64::INFINITY);
+        // the horizon of an eye at 10 m is 12.2 km away, and 11.3 km without refraction
+        for col in 1..41 {
+            let expected = if col <= 12 {
+                VIEWSHED_VISIBLE
+            } else {
+                VIEWSHED_HIDDEN
+            };
+            assert_eq!(seen.get(0, col).unwrap(), expected, "{col} km");
+        }
+
+        // 21.3 m is the height that reaches the line of sight at 30 km
+        for (island, expected) in [(20.0, VIEWSHED_HIDDEN), (23.0, VIEWSHED_VISIBLE)] {
+            sea.set(0, 30, island);
+            let seen = viewshed(&sea, 0, 0, 10.0, f64::INFINITY);
+            assert_eq!(seen.get(0, 30).unwrap(), expected, "island of {island} m");
+        }
     }
 
     #[test]

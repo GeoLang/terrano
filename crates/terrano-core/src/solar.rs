@@ -221,7 +221,7 @@ pub struct SunPosition {
 }
 
 const BLOCK_CELLS: usize = 16;
-const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
+pub(crate) const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
 
 struct Terrain {
     heights: Vec<f32>,
