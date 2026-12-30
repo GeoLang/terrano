@@ -12,7 +12,8 @@ pub struct GridCell {
 #[derive(Debug, Clone)]
 pub struct LeastCosts {
     costs: Raster,
-    arrival_moves: Vec<Option<u8>>,
+    // the cell each path comes from, a start comes from itself
+    came_from: Vec<u32>,
 }
 
 impl LeastCosts {
@@ -29,81 +30,125 @@ impl LeastCosts {
         if self.costs.is_nodata(cost) {
             return None;
         }
+        let width = self.costs.width();
         let mut path = vec![destination];
-        let mut cell = destination;
-        while let Some(arrival) = self.arrival_moves[cell.row * self.costs.width() + cell.column] {
-            let (rows, columns) = MOVES[usize::from(arrival)].to;
-            cell = GridCell {
-                row: cell.row.wrapping_add_signed(-rows),
-                column: cell.column.wrapping_add_signed(-columns),
-            };
-            path.push(cell);
+        let mut index = destination.row * width + destination.column;
+        while self.came_from[index] as usize != index {
+            index = self.came_from[index] as usize;
+            path.push(GridCell {
+                row: index / width,
+                column: index % width,
+            });
         }
         path.reverse();
         Some(path)
     }
 }
 
-type Offset = (isize, isize);
+pub(crate) type Offset = (isize, isize);
 
-#[derive(Clone, Copy)]
-enum Between {
-    Nothing,
-    CornerOf([Offset; 2]),
-    Crossed([Offset; 2]),
+struct CrossedCell {
+    index: isize,
+    share: f64,
 }
 
-#[derive(Clone, Copy)]
-struct Move {
+// a straight line between two cell centres, with cells as steps in the data of a raster
+pub(crate) struct Move {
     to: Offset,
-    between: Between,
+    to_index: isize,
+    crossed: Vec<CrossedCell>,
+    beside_corners: Vec<[isize; 2]>,
+    pub(crate) length_in_cells: f64,
 }
 
 impl Move {
-    const fn new(rows: isize, columns: isize) -> Move {
-        let between = match (rows.abs(), columns.abs()) {
-            (1, 1) => Between::CornerOf([(rows, 0), (0, columns)]),
-            (2, _) => Between::Crossed([(rows / 2, 0), (rows / 2, columns)]),
-            (_, 2) => Between::Crossed([(0, columns / 2), (rows, columns / 2)]),
-            _ => Between::Nothing,
-        };
+    pub(crate) fn new(to: Offset, raster_width: usize) -> Move {
+        let index_of = |(rows, columns): Offset| rows * raster_width as isize + columns;
+        let (rows, columns) = (to.0.abs(), to.1.abs());
+        let (mut row, mut column) = (0, 0);
+        let mut entered = 0.0;
+        let mut crossed = Vec::new();
+        let mut beside_corners = Vec::new();
+        while (row, column) != (rows, columns) {
+            let here = (row * to.0.signum(), column * to.1.signum());
+            let below = (here.0 + to.0.signum(), here.1);
+            let beside = (here.0, here.1 + to.1.signum());
+            // the next side is crossed at (2 row + 1) / 2 rows or at (2 column + 1) / 2 columns of the line
+            let next_side = ((2 * row + 1) * columns).cmp(&((2 * column + 1) * rows));
+            let left = match next_side {
+                Ordering::Less => (2 * row + 1) as f64 / (2 * rows) as f64,
+                _ => (2 * column + 1) as f64 / (2 * columns) as f64,
+            };
+            crossed.push(CrossedCell {
+                index: index_of(here),
+                share: left - entered,
+            });
+            entered = left;
+            if next_side.is_eq() {
+                beside_corners.push([index_of(below), index_of(beside)]);
+            }
+            row += isize::from(next_side.is_le());
+            column += isize::from(next_side.is_ge());
+        }
+        crossed.push(CrossedCell {
+            index: index_of(to),
+            share: 1.0 - entered,
+        });
         Move {
-            to: (rows, columns),
-            between,
+            to,
+            to_index: index_of(to),
+            crossed,
+            beside_corners,
+            length_in_cells: (to.0 as f64).hypot(to.1 as f64),
         }
     }
 
-    fn length_in_cells(&self) -> f64 {
-        (self.to.0 as f64).hypot(self.to.1 as f64)
+    pub(crate) fn direction(&self) -> (f64, f64) {
+        (
+            self.to.0 as f64 / self.length_in_cells,
+            self.to.1 as f64 / self.length_in_cells,
+        )
+    }
+
+    fn end_from(&self, from: usize) -> usize {
+        from.wrapping_add_signed(self.to_index)
+    }
+
+    pub(crate) fn crossed_from(&self, from: usize) -> impl Iterator<Item = (usize, f64)> {
+        self.crossed
+            .iter()
+            .map(move |cell| (from.wrapping_add_signed(cell.index), cell.share))
+    }
+
+    fn is_open(&self, from: usize, has_value: impl Fn(usize) -> bool) -> bool {
+        self.crossed_from(from).all(|(cell, _)| has_value(cell))
+            && self.beside_corners.iter().all(|beside| {
+                beside
+                    .iter()
+                    .any(|cell| has_value(from.wrapping_add_signed(*cell)))
+            })
     }
 }
 
 // the longest detour over a uniform raster is 2.8% with these sixteen moves and 8.2% with the first eight
-const MOVES: [Move; 16] = [
-    Move::new(0, 1),
-    Move::new(1, 0),
-    Move::new(0, -1),
-    Move::new(-1, 0),
-    Move::new(1, 1),
-    Move::new(1, -1),
-    Move::new(-1, -1),
-    Move::new(-1, 1),
-    Move::new(1, 2),
-    Move::new(2, 1),
-    Move::new(2, -1),
-    Move::new(1, -2),
-    Move::new(-1, -2),
-    Move::new(-2, -1),
-    Move::new(-2, 1),
-    Move::new(-1, 2),
+const MOVES: [Offset; 16] = [
+    (0, 1),
+    (1, 0),
+    (0, -1),
+    (-1, 0),
+    (1, 1),
+    (1, -1),
+    (-1, -1),
+    (-1, 1),
+    (1, 2),
+    (2, 1),
+    (2, -1),
+    (1, -2),
+    (-1, -2),
+    (-2, -1),
+    (-2, 1),
+    (-1, 2),
 ];
-
-struct MoveValues {
-    from: f64,
-    to: f64,
-    crossed: Option<[f64; 2]>,
-    distance: f64,
-}
 
 #[derive(PartialEq)]
 struct QueuedCell {
@@ -129,95 +174,103 @@ impl Ord for QueuedCell {
     }
 }
 
+pub(crate) struct CostSearch<'a> {
+    // cells without a value are barriers
+    pub(crate) surface: &'a Raster,
+    pub(crate) starts: &'a [GridCell],
+    pub(crate) highest_cost: f64,
+}
+
+impl CostSearch<'_> {
+    pub(crate) fn run<'m, Moves: Iterator<Item = &'m Move>>(
+        &self,
+        moves_from: impl Fn(usize) -> Moves,
+        move_cost: impl Fn(usize, &Move) -> f64,
+    ) -> Result<LeastCosts, Error> {
+        let surface = self.surface;
+        let (width, height) = (surface.width(), surface.height());
+        // costs start at 0, which is the nodata value of some land cover rasters
+        let mut costs = Raster::new(width, height, surface.cell_size, f64::NAN);
+        let mut came_from = vec![0; width * height];
+        let mut queue = BinaryHeap::new();
+        if self.starts.is_empty() {
+            return Err(Error::InvalidInput(
+                "a least cost search needs a start".into(),
+            ));
+        }
+        for &GridCell { row, column } in self.starts {
+            let value = surface.get(row, column).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "the start at row {row}, column {column} is outside the {height} by {width} raster"
+                ))
+            })?;
+            if surface.is_nodata(value) {
+                return Err(Error::InvalidInput(format!(
+                    "the start at row {row}, column {column} is on a nodata cell"
+                )));
+            }
+            let index = row * width + column;
+            costs.set(row, column, 0.0);
+            came_from[index] = index as u32;
+            queue.push(QueuedCell { cost: 0.0, index });
+        }
+        let has_value = |cell: usize| !surface.is_nodata(surface.data()[cell]);
+        while let Some(QueuedCell { cost, index }) = queue.pop() {
+            if cost > costs.data()[index] {
+                continue;
+            }
+            let (row, column) = (index / width, index % width);
+            for step in moves_from(index) {
+                let is_inside = row
+                    .checked_add_signed(step.to.0)
+                    .is_some_and(|row| row < height)
+                    && column
+                        .checked_add_signed(step.to.1)
+                        .is_some_and(|column| column < width);
+                if !is_inside {
+                    continue;
+                }
+                let to_index = step.end_from(index);
+                let known_cost = costs.data()[to_index];
+                if known_cost <= cost || !step.is_open(index, has_value) {
+                    continue;
+                }
+                let added_cost = move_cost(index, step);
+                // round trips over a negative cost get cheaper without end
+                if added_cost < 0.0 {
+                    return Err(Error::InvalidInput(format!(
+                        "a move from row {row}, column {column} costs {added_cost}, and a cost has to be at least 0"
+                    )));
+                }
+                let arrival_cost = cost + added_cost;
+                if arrival_cost <= self.highest_cost
+                    && (known_cost.is_nan() || arrival_cost < known_cost)
+                {
+                    costs.data_mut()[to_index] = arrival_cost;
+                    came_from[to_index] = index as u32;
+                    queue.push(QueuedCell {
+                        cost: arrival_cost,
+                        index: to_index,
+                    });
+                }
+            }
+        }
+        Ok(LeastCosts { costs, came_from })
+    }
+}
+
 fn least_costs(
     surface: &Raster,
     starts: &[GridCell],
-    move_cost: impl Fn(MoveValues) -> f64,
+    move_cost: impl Fn(usize, &Move) -> f64,
 ) -> Result<LeastCosts, Error> {
-    let (width, height) = (surface.width(), surface.height());
-    // costs start at 0, which is the nodata value of some land cover rasters
-    let mut costs = Raster::new(width, height, surface.cell_size, f64::NAN);
-    let mut arrival_moves = vec![None; width * height];
-    let mut queue = BinaryHeap::new();
-    if starts.is_empty() {
-        return Err(Error::InvalidInput(
-            "a least cost search needs a start".into(),
-        ));
-    }
-    for &GridCell { row, column } in starts {
-        let value = surface.get(row, column).ok_or_else(|| {
-            Error::InvalidInput(format!(
-                "the start at row {row}, column {column} is outside the {height} by {width} raster"
-            ))
-        })?;
-        if surface.is_nodata(value) {
-            return Err(Error::InvalidInput(format!(
-                "the start at row {row}, column {column} is on a nodata cell"
-            )));
-        }
-        costs.set(row, column, 0.0);
-        queue.push(QueuedCell {
-            cost: 0.0,
-            index: row * width + column,
-        });
-    }
-    let distances = MOVES.map(|step| step.length_in_cells() * surface.cell_size);
-    while let Some(QueuedCell { cost, index }) = queue.pop() {
-        if cost > costs.data()[index] {
-            continue;
-        }
-        let (row, column) = (index / width, index % width);
-        let valid_value = |(rows, columns): Offset| {
-            surface
-                .get(
-                    row.checked_add_signed(rows)?,
-                    column.checked_add_signed(columns)?,
-                )
-                .filter(|value| !surface.is_nodata(*value))
-        };
-        let from = surface.data()[index];
-        for (step, (Move { to, between }, distance)) in MOVES.iter().zip(distances).enumerate() {
-            let Some(to_value) = valid_value(*to) else {
-                continue;
-            };
-            let crossed = match between {
-                Between::Nothing => None,
-                Between::CornerOf(beside) => {
-                    if beside.iter().all(|cell| valid_value(*cell).is_none()) {
-                        continue;
-                    }
-                    None
-                }
-                Between::Crossed(crossed) => {
-                    let [Some(first), Some(second)] = crossed.map(valid_value) else {
-                        continue;
-                    };
-                    Some([first, second])
-                }
-            };
-            let arrival_cost = cost
-                + move_cost(MoveValues {
-                    from,
-                    to: to_value,
-                    crossed,
-                    distance,
-                });
-            let to_index = index.wrapping_add_signed(to.0 * width as isize + to.1);
-            let known_cost = costs.data()[to_index];
-            if known_cost.is_nan() || arrival_cost < known_cost {
-                costs.data_mut()[to_index] = arrival_cost;
-                arrival_moves[to_index] = Some(step as u8);
-                queue.push(QueuedCell {
-                    cost: arrival_cost,
-                    index: to_index,
-                });
-            }
-        }
-    }
-    Ok(LeastCosts {
-        costs,
-        arrival_moves,
-    })
+    let moves = MOVES.map(|to| Move::new(to, surface.width()));
+    let search = CostSearch {
+        surface,
+        starts,
+        highest_cost: f64::INFINITY,
+    };
+    search.run(|_| moves.iter(), move_cost)
 }
 
 fn refuse_cell(raster: &Raster, refused: impl Fn(f64) -> bool, rule: &str) -> Result<(), Error> {
@@ -245,13 +298,13 @@ pub fn cumulative_cost(
         |cost| cost < 0.0 || cost.is_infinite(),
         "and a cost has to be finite and at least 0",
     )?;
-    least_costs(cost_per_distance, starts, |step| {
-        let mean = match step.crossed {
-            // a straight line between the centres is as long in each of the four cells
-            Some([first, second]) => (step.from + first + second + step.to) / 4.0,
-            None => (step.from + step.to) / 2.0,
-        };
-        mean * step.distance
+    let (values, cell_size) = (cost_per_distance.data(), cost_per_distance.cell_size);
+    least_costs(cost_per_distance, starts, |from, step| {
+        let mean: f64 = step
+            .crossed_from(from)
+            .map(|(cell, share)| values[cell] * share)
+            .sum();
+        mean * step.length_in_cells * cell_size
     })
 }
 
@@ -269,16 +322,17 @@ pub fn walking_time(elevation: &Raster, starts: &[GridCell]) -> Result<LeastCost
         "and an elevation has to be finite",
     )?;
     let steep_descent = STEEP_DESCENT_DEGREES.to_radians().tan();
-    least_costs(elevation, starts, |step| {
-        let climb = step.to - step.from;
+    least_costs(elevation, starts, |from, step| {
+        let distance = step.length_in_cells * elevation.cell_size;
+        let climb = elevation.data()[step.end_from(from)] - elevation.data()[from];
         let climb_seconds = if climb >= 0.0 {
             climb * SECONDS_PER_METRE_CLIMBED
-        } else if -climb > steep_descent * step.distance {
+        } else if -climb > steep_descent * distance {
             -climb * SECONDS_PER_METRE_DESCENDED
         } else {
             climb * SECONDS_PER_METRE_DESCENDED
         };
-        step.distance * SECONDS_PER_METRE + climb_seconds
+        distance * SECONDS_PER_METRE + climb_seconds
     })
 }
 
@@ -342,6 +396,33 @@ mod tests {
     }
 
     #[test]
+    fn a_long_move_has_its_share_in_each_cell_and_every_corner_on_its_way() {
+        const WIDTH: usize = 100;
+        let from = 50 * WIDTH + 50;
+        let shares =
+            |to: Offset| -> Vec<(usize, f64)> { Move::new(to, WIDTH).crossed_from(from).collect() };
+        let expected = [(0, 1.0), (1, 2.0), (99, 2.0), (100, 1.0)];
+        // a line of three columns west and one row down crosses the first side after a sixth of it
+        let expected = expected.map(|(step, sixths)| match step {
+            0 => (from, sixths / 6.0),
+            1 => (from - 1, sixths / 6.0),
+            99 => (from + WIDTH - 2, sixths / 6.0),
+            _ => (from + WIDTH - 3, sixths / 6.0),
+        });
+        for (found, expected) in shares((1, -3)).iter().zip(expected) {
+            assert_eq!(found.0, expected.0);
+            assert_close(found.1, expected.1);
+        }
+        let corners = Move::new((1, -3), WIDTH).beside_corners;
+        assert_eq!(corners, [[WIDTH as isize - 1, -2]]);
+        for to in [(7, 3), (-12, 5), (0, 1), (-1, 1), (4, -9)] {
+            let shares = shares(to);
+            assert_close(shares.iter().map(|(_, share)| share).sum(), 1.0);
+            assert!(shares.iter().all(|(_, share)| *share > 0.0), "{to:?}");
+        }
+    }
+
+    #[test]
     fn a_path_goes_round_dear_cells_and_through_the_gap() {
         let (width, wall, gap) = (7, 3, 6);
         let values = (0..width * width)
@@ -396,6 +477,21 @@ mod tests {
                 .to_string();
             assert!(error.contains("row 0, column 1"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_search_ends_whatever_a_move_costs() {
+        let surface = raster(4, vec![1.0; 16]);
+        let ended = |added_cost: f64| least_costs(&surface, &[cell(0, 0)], |_, _| added_cost);
+        let error = ended(-1.0).unwrap_err().to_string();
+        assert!(error.contains("costs -1"), "{error}");
+        let reached = |added_cost: f64| {
+            let costs = ended(added_cost).unwrap().into_costs();
+            costs.data().iter().filter(|cost| !cost.is_nan()).count()
+        };
+        assert_eq!(reached(0.0), 16);
+        assert_eq!(reached(f64::NAN), 1);
+        assert_eq!(reached(f64::INFINITY), 16);
     }
 
     #[test]

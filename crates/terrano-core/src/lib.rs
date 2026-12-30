@@ -15,6 +15,7 @@ mod drainage;
 mod error;
 mod flood;
 mod focal;
+mod fuel_models;
 mod geomorphon;
 mod geotiff;
 pub mod grib;
@@ -47,6 +48,7 @@ mod viewshed;
 mod water_hollows;
 mod watershed;
 mod wetness_index;
+mod wildfire;
 mod zonal;
 
 pub use algebra::{BinaryOp, UnaryOp, reclassify};
@@ -70,6 +72,7 @@ pub use drainage::{breach_depressions, multiple_flow_accumulation};
 pub use error::Error;
 pub use flood::flood_depth;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
+pub use fuel_models::fuel_model_codes;
 pub use geomorphon::{Landform, geomorphon};
 pub use geotiff::{
     SampleGrid, TypedBand, read_geotiff, read_geotiff_bands, write_geotiff, write_geotiff_bands,
@@ -122,4 +125,8 @@ pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
 pub use water_hollows::{HeightGap, WaterHollow, WaterHollows, height_gaps, water_hollows};
 pub use watershed::{stream_order, watershed};
 pub use wetness_index::wetness_index;
+pub use wildfire::{
+    ClassFuel, FireSpread, FireWeather, FuelMoisture, check_class_fuels, fire_arrival_minutes,
+    fire_spread,
+};
 pub use zonal::{ZoneStats, zonal_stats};
