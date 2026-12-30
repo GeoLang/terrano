@@ -117,18 +117,15 @@
 <div class="card">
 <h3>Time Series</h3>
 <ul>
-<li><code>RasterStack</code> over timestamped layers</li>
-<li>Mean, median, min, max and standard deviation composites</li>
-<li>Per-pixel trend with its significance, unusual years, growing seasons and change detection</li>
-<li>Anomaly z-scores and phenology metrics</li>
-<li>Normalized difference indices such as NDVI</li>
+<li>Per-pixel trend with its significance, unusual years and growing seasons</li>
+<li>Gaps filled from the clear dates before and after</li>
 </ul>
 </div>
 <div class="card">
 <h3>Browser</h3>
 <ul>
 <li><code>terrano-wasm</code> over flat f64 buffers</li>
-<li>Terrain, algebra, contours, polygonize, focal and zonal</li>
+<li>Terrain, reclassify, normalized difference, contours, polygonize, focal and zonal</li>
 <li>COG writing through <code>writeCog</code> and <code>writeCogBands</code></li>
 <li>Builds for <code>wasm32-unknown-unknown</code> with no C toolchain</li>
 </ul>

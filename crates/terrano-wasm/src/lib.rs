@@ -11,7 +11,7 @@
 
 use terrano_core::{
     BandedRaster, BinaryOp, CellSpacing, CogParams, Compression, FocalStat, GeoKeyDirectory,
-    Neighborhood, Predictor, Raster, RegionPolygon, SampleFormat, UnaryOp,
+    Neighborhood, Predictor, Raster, RegionPolygon, SampleFormat,
 };
 use wasm_bindgen::prelude::*;
 
@@ -109,18 +109,6 @@ pub fn aspect(
     Ok(terrano_core::aspect_with_spacing(&dem, spacing).into_data())
 }
 
-#[wasm_bindgen(js_name = fillSinks)]
-pub fn fill_sinks(
-    data: &[f64],
-    width: usize,
-    height: usize,
-    cell_size: f64,
-    nodata: f64,
-) -> Result<Vec<f64>, JsError> {
-    let dem = raster(data, width, height, cell_size, nodata)?;
-    Ok(terrano_core::fill_sinks(&dem).into_data())
-}
-
 /// `classes` is flat (min_inclusive, max_exclusive, new_value) triples.
 #[wasm_bindgen]
 pub fn reclassify(
@@ -139,61 +127,6 @@ pub fn reclassify(
     let triples: Vec<(f64, f64, f64)> = classes.chunks(3).map(|c| (c[0], c[1], c[2])).collect();
     let src = raster(data, width, height, cell_size, nodata)?;
     Ok(terrano_core::reclassify(&src, &triples).into_data())
-}
-
-fn unary_op(op: &str, operand: f64) -> Result<UnaryOp, JsError> {
-    Ok(match op {
-        "add" => UnaryOp::Add(operand),
-        "multiply" => UnaryOp::Multiply(operand),
-        "sqrt" => UnaryOp::Sqrt,
-        "abs" => UnaryOp::Abs,
-        "log" => UnaryOp::Log,
-        _ => return Err(JsError::new(&format!("unknown unary op {op:?}"))),
-    })
-}
-
-#[wasm_bindgen(js_name = applyUnary)]
-pub fn apply_unary(
-    data: &[f64],
-    width: usize,
-    height: usize,
-    cell_size: f64,
-    nodata: f64,
-    op: &str,
-    operand: f64,
-) -> Result<Vec<f64>, JsError> {
-    let src = raster(data, width, height, cell_size, nodata)?;
-    Ok(src.apply_unary(&unary_op(op, operand)?).into_data())
-}
-
-fn binary_op(op: &str) -> Result<BinaryOp, JsError> {
-    Ok(match op {
-        "add" => BinaryOp::Add,
-        "subtract" => BinaryOp::Subtract,
-        "multiply" => BinaryOp::Multiply,
-        "divide" => BinaryOp::Divide,
-        "min" => BinaryOp::Min,
-        "max" => BinaryOp::Max,
-        _ => return Err(JsError::new(&format!("unknown binary op {op:?}"))),
-    })
-}
-
-#[wasm_bindgen(js_name = applyBinary)]
-pub fn apply_binary(
-    a: &[f64],
-    b: &[f64],
-    width: usize,
-    height: usize,
-    cell_size: f64,
-    nodata: f64,
-    op: &str,
-) -> Result<Vec<f64>, JsError> {
-    let left = raster(a, width, height, cell_size, nodata)?;
-    let right = raster(b, width, height, cell_size, nodata)?;
-    Ok(left
-        .apply_binary(&right, &binary_op(op)?)
-        .map_err(|e| JsError::new(&e.to_string()))?
-        .into_data())
 }
 
 /// (a - b) / (a + b), the NDVI/NDWI family, composed from the same binary ops
@@ -729,15 +662,5 @@ mod tests {
                 &data[band * cells..(band + 1) * cells]
             );
         }
-    }
-
-    #[test]
-    fn binary_and_unary_ops_parse_their_names() {
-        let a = [4.0, 9.0];
-        let b = [2.0, 3.0];
-        let div = apply_binary(&a, &b, 2, 1, 1.0, NODATA, "divide").unwrap();
-        assert_eq!(div, vec![2.0, 3.0]);
-        let sqrt = apply_unary(&a, 2, 1, 1.0, NODATA, "sqrt", 0.0).unwrap();
-        assert_eq!(sqrt, vec![2.0, 3.0]);
     }
 }

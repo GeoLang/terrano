@@ -81,7 +81,7 @@ pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,
 };
-pub use timeseries::{ChangeResult, CompositeMethod, GapFill, GapFilled, RasterStack};
+pub use timeseries::{GapFill, GapFilled};
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
 pub use watershed::{stream_order, watershed};
 pub use zonal::{ZoneStats, zonal_stats};

@@ -48,6 +48,7 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
+- 2026-12-30: `RasterStack` with its composites, change detection and normalized difference, and the wasm exports `fillSinks`, `applyUnary` and `applyBinary`, which nothing called.
 - 2026-12-28: `RasterStack::linear_trend`, `anomaly_zscore` and `phenology`, which gave no significance and wrong season dates.
 - 2026-12-09: the `netcdf` module. geoplumb reads NetCDF through netcdf-reader, and nothing else called it.
 
