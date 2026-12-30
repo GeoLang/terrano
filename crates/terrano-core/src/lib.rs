@@ -49,6 +49,7 @@ mod terrain;
 mod terrain_position;
 mod timeseries;
 mod two_groups;
+mod valley_flatness;
 mod viewshed;
 mod water_hollows;
 mod watershed;
@@ -134,6 +135,7 @@ pub use timeseries::{GapFill, GapFilled};
 pub use two_groups::{
     FEWEST_CELLS_OF_A_PEAK, GroupOfValues, Histogram, NoWaterFound, TwoGroups, WaterAndLand,
 };
+pub use valley_flatness::valley_flatness;
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
 pub use water_hollows::{HeightGap, WaterHollow, WaterHollows, height_gaps, water_hollows};
 pub use watershed::{stream_order, watershed};

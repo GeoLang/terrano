@@ -30,6 +30,12 @@ pub enum Neighborhood {
     Circle,
 }
 
+pub(crate) fn circle_half_widths(radius: usize) -> Vec<usize> {
+    (0..=2 * radius)
+        .map(|window_row| (radius.pow(2) - window_row.abs_diff(radius).pow(2)).isqrt())
+        .collect()
+}
+
 /// Summarize each cell's neighbourhood.
 ///
 /// The window clips at the raster edge and skips nodata neighbours, so a
@@ -37,12 +43,10 @@ pub enum Neighborhood {
 /// stays nodata rather than being filled from its neighbours, which would grow
 /// the data area on every pass.
 pub fn focal_stats(raster: &Raster, radius: usize, shape: Neighborhood, stat: FocalStat) -> Raster {
-    let half_widths: Vec<usize> = (0..=2 * radius)
-        .map(|window_row| match shape {
-            Neighborhood::Square => radius,
-            Neighborhood::Circle => (radius.pow(2) - window_row.abs_diff(radius).pow(2)).isqrt(),
-        })
-        .collect();
+    let half_widths = match shape {
+        Neighborhood::Square => vec![radius; 2 * radius + 1],
+        Neighborhood::Circle => circle_half_widths(radius),
+    };
     let whole = CellBlock {
         columns: 0..raster.width(),
         rows: 0..raster.height(),
