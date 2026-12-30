@@ -17,6 +17,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Viewshed**: line-of-sight visibility from an observer cell with the curvature of the earth and refraction, ray cast to every cell inside a radius
 - **Least cost paths**: `cumulative_cost` accumulates a cost raster outwards from start cells and `walking_time` the seconds a walker takes over a DEM in metres, by Naismith's rule with Langmuir's correction for descents. `LeastCosts::path_to` gives the cells of the cheapest path. Dijkstra's search over 16 moves, with nodata as a barrier
 - **Solar energy**: `daily_sun` sums the clear sky energy in Wh/m2 and the hours of direct sun each cell of a DEM gets on one day, with terrain shadows
+- **Solar energy of a period**: `solar_energy_of_period` sums the clear sky energy from one date to another, of a year too, from at most 13 days
+- **Horizon**: `PointOnTerrain` gives the height of the horizon in any direction from one cell of a DEM, how far the heights reach there, and when the sun is above the terrain on a date
 - **Runoff**: water depth and discharge at the end of a storm of steady rain, from a shallow water solver over the DEM with Manning friction and a constant infiltration rate
 - **Sun on slopes**: `sun_on_slopes` gives the cosine of the angle between the sun and each slope of a DEM, and the cells without direct light
 - **Watershed delineation**: every cell of a D8 flow direction raster labelled by the pit, flat or edge cell it drains to. Pour points are found by tracing, not supplied

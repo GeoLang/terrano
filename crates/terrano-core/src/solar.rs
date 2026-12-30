@@ -56,33 +56,86 @@ pub struct DailySun {
 
 const SOLAR_CONSTANT: f64 = 1367.0;
 
-struct SunOfDay {
-    sin_declination: f64,
-    cos_declination: f64,
-    irradiance_above_atmosphere: f64,
+pub(crate) struct SolarCoordinates {
+    mean_longitude_degrees: f64,
+    pub(crate) ecliptic_longitude: f64,
+    pub(crate) obliquity: f64,
+    astronomical_units: f64,
 }
 
-impl SunOfDay {
-    fn at_noon(days_since_2000: i64, longitude_degrees: f64) -> SunOfDay {
+impl SolarCoordinates {
+    pub(crate) fn at_noon(days_since_2000: i64, longitude_degrees: f64) -> SolarCoordinates {
         // us naval observatory, computing approximate solar coordinates, days count from noon of 1 january 2000
         let days = days_since_2000 as f64 - longitude_degrees / 360.0;
         let mean_anomaly = (357.529 + 0.98560028 * days).to_radians();
         let mean_longitude = 280.459 + 0.98564736 * days;
-        let ecliptic_longitude =
-            (mean_longitude + 1.915 * mean_anomaly.sin() + 0.020 * (2.0 * mean_anomaly).sin())
-                .to_radians();
-        let obliquity = (23.439 - 0.00000036 * days).to_radians();
-        let sin_declination = obliquity.sin() * ecliptic_longitude.sin();
-        let astronomical_units =
-            1.00014 - 0.01671 * mean_anomaly.cos() - 0.00014 * (2.0 * mean_anomaly).cos();
-        SunOfDay {
-            sin_declination,
-            cos_declination: (1.0 - sin_declination * sin_declination).sqrt(),
-            irradiance_above_atmosphere: SOLAR_CONSTANT / astronomical_units.powi(2),
+        SolarCoordinates {
+            mean_longitude_degrees: mean_longitude,
+            ecliptic_longitude: (mean_longitude
+                + 1.915 * mean_anomaly.sin()
+                + 0.020 * (2.0 * mean_anomaly).sin())
+            .to_radians(),
+            obliquity: (23.439 - 0.00000036 * days).to_radians(),
+            astronomical_units: 1.00014
+                - 0.01671 * mean_anomaly.cos()
+                - 0.00014 * (2.0 * mean_anomaly).cos(),
         }
     }
 
-    fn sunset_hour_angle(&self, sin_latitude: f64, cos_latitude: f64) -> f64 {
+    pub(crate) fn sin_declination(&self) -> f64 {
+        self.obliquity.sin() * self.ecliptic_longitude.sin()
+    }
+
+    pub(crate) fn irradiance_above_atmosphere(&self) -> f64 {
+        SOLAR_CONSTANT / self.astronomical_units.powi(2)
+    }
+
+    pub(crate) fn equation_of_time_hours(&self) -> f64 {
+        let (sin_longitude, cos_longitude) = self.ecliptic_longitude.sin_cos();
+        let right_ascension = (self.obliquity.cos() * sin_longitude).atan2(cos_longitude);
+        // solar noon is this much before noon on a clock
+        let turns = (self.mean_longitude_degrees - right_ascension.to_degrees()) / 360.0;
+        24.0 * (turns - turns.round())
+    }
+}
+
+pub(crate) struct SunOfDay {
+    sin_declination: f64,
+    cos_declination: f64,
+    pub(crate) irradiance_above_atmosphere: f64,
+}
+
+impl SunOfDay {
+    pub(crate) fn new(sin_declination: f64, irradiance_above_atmosphere: f64) -> SunOfDay {
+        SunOfDay {
+            sin_declination,
+            cos_declination: (1.0 - sin_declination * sin_declination).sqrt(),
+            irradiance_above_atmosphere,
+        }
+    }
+
+    pub(crate) fn of(coordinates: &SolarCoordinates) -> SunOfDay {
+        SunOfDay::new(
+            coordinates.sin_declination(),
+            coordinates.irradiance_above_atmosphere(),
+        )
+    }
+
+    pub(crate) fn direction(
+        &self,
+        hour_angle: f64,
+        sin_latitude: f64,
+        cos_latitude: f64,
+    ) -> [f64; 3] {
+        let (sin_hour, cos_hour) = hour_angle.sin_cos();
+        [
+            -self.cos_declination * sin_hour,
+            cos_latitude * self.sin_declination - sin_latitude * self.cos_declination * cos_hour,
+            sin_latitude * self.sin_declination + cos_latitude * self.cos_declination * cos_hour,
+        ]
+    }
+
+    pub(crate) fn sunset_hour_angle(&self, sin_latitude: f64, cos_latitude: f64) -> f64 {
         let cosine = -(sin_latitude * self.sin_declination) / (cos_latitude * self.cos_declination);
         cosine.clamp(-1.0, 1.0).acos()
     }
@@ -139,7 +192,7 @@ impl Atmosphere {
     }
 }
 
-struct Surface {
+pub(crate) struct Surface {
     normal: [f64; 3],
     slope: f64,
 }
@@ -223,7 +276,7 @@ pub struct SunPosition {
 const BLOCK_CELLS: usize = 16;
 pub(crate) const EARTH_RADIUS_METRES: f64 = 6_371_000.0;
 
-struct Terrain {
+pub(crate) struct Terrain {
     heights: Vec<f32>,
     width: usize,
     height: usize,
@@ -233,7 +286,7 @@ struct Terrain {
 }
 
 impl Terrain {
-    fn new(dem: &Raster) -> Terrain {
+    pub(crate) fn new(dem: &Raster) -> Terrain {
         let (width, height) = (dem.width(), dem.height());
         let heights: Vec<f32> = dem
             .data()
@@ -273,7 +326,7 @@ impl Terrain {
         }
     }
 
-    fn sunbeam(
+    pub(crate) fn sunbeam(
         &self,
         (row, column): (usize, usize),
         place: &CellOnEarth,
@@ -310,7 +363,7 @@ impl Terrain {
     }
 }
 
-struct Sunbeam<'a> {
+pub(crate) struct Sunbeam<'a> {
     terrain: &'a Terrain,
     row: f64,
     column: f64,
@@ -321,6 +374,11 @@ struct Sunbeam<'a> {
     metres_per_step: f64,
 }
 
+pub(crate) struct HeightsBelow {
+    pub(crate) end_metres: f64,
+    pub(crate) have_gaps: bool,
+}
+
 struct SunbeamPoint {
     row: f64,
     column: f64,
@@ -328,15 +386,21 @@ struct SunbeamPoint {
 }
 
 impl Sunbeam<'_> {
-    fn point(&self, step: usize) -> Option<SunbeamPoint> {
+    fn row_and_column(&self, step: usize) -> Option<(f64, f64)> {
         let along = step as f64;
         let row = self.row + along * self.rows_per_step;
         let column = self.column + along * self.columns_per_step;
-        let earth_drop = (along * self.metres_per_step).powi(2) / (2.0 * EARTH_RADIUS_METRES);
-        let height = self.ground + along * self.rise_per_step + earth_drop;
         let inside = (0.0..=(self.terrain.height - 1) as f64).contains(&row)
             && (0.0..=(self.terrain.width - 1) as f64).contains(&column);
-        (inside && height <= self.terrain.highest).then_some(SunbeamPoint {
+        inside.then_some((row, column))
+    }
+
+    fn point(&self, step: usize) -> Option<SunbeamPoint> {
+        let along = step as f64;
+        let (row, column) = self.row_and_column(step)?;
+        let earth_drop = (along * self.metres_per_step).powi(2) / (2.0 * EARTH_RADIUS_METRES);
+        let height = self.ground + along * self.rise_per_step + earth_drop;
+        (height <= self.terrain.highest).then_some(SunbeamPoint {
             row,
             column,
             height,
@@ -355,6 +419,28 @@ impl Sunbeam<'_> {
             * rise_to(self.rows_per_step.signum(), 0.0)
             + self.columns_per_step.abs() * rise_to(0.0, self.columns_per_step.signum());
         ground_rise_per_step > self.rise_per_step
+    }
+
+    pub(crate) fn is_blocked(&self) -> bool {
+        self.starts_below_the_ground() || self.is_blocked_from(1)
+    }
+
+    pub(crate) fn heights_below(&self) -> HeightsBelow {
+        let mut below = HeightsBelow {
+            end_metres: 0.0,
+            have_gaps: false,
+        };
+        let mut is_in_gap = false;
+        let places = (1..).map_while(|step| Some((step, self.row_and_column(step)?)));
+        for (step, (row, column)) in places {
+            if self.terrain.height_on_grid_line(row, column).is_nan() {
+                is_in_gap = true;
+                continue;
+            }
+            below.end_metres = step as f64 * self.metres_per_step;
+            below.have_gaps |= is_in_gap;
+        }
+        below
     }
 
     fn first_step_out_of_the_hillside(&self) -> usize {
@@ -425,7 +511,7 @@ pub fn sun_on_slopes<E>(
             let cosine = surface.cosine_to(&toward_sun);
             let is_blocked = || {
                 let sunbeam = terrain.sunbeam((row, column), &place, toward_sun);
-                sunbeam.starts_below_the_ground() || sunbeam.is_blocked_from(1)
+                sunbeam.is_blocked()
             };
             // cosines interpolated between a slope that faces away and a cast shadow can be above 0
             let is_shaded = cosine <= 0.0 || (sin_zenith > 0.0 && is_blocked());
@@ -439,31 +525,38 @@ pub fn sun_on_slopes<E>(
     Ok(result)
 }
 
-const HOURS_PER_RADIAN: f64 = 12.0 / PI;
-const LONGEST_TIME_STEP_HOURS: f64 = 5.0 / 60.0;
+pub(crate) const HOURS_PER_RADIAN: f64 = 12.0 / PI;
+pub(crate) const LONGEST_TIME_STEP_HOURS: f64 = 5.0 / 60.0;
 
-struct Day<'a> {
-    terrain: &'a Terrain,
-    days_since_2000: i64,
+pub(crate) struct LitTerrain {
+    terrain: Terrain,
     atmosphere: Atmosphere,
     albedo: f64,
 }
 
-struct CellTotals {
-    watt_hours: f64,
-    sun_hours: f64,
+pub(crate) struct CellTotals {
+    pub(crate) watt_hours: f64,
+    pub(crate) sun_hours: f64,
 }
 
-impl Day<'_> {
-    fn cell_totals(
+impl LitTerrain {
+    pub(crate) fn new(dem: &Raster, sky: ClearSky) -> LitTerrain {
+        LitTerrain {
+            terrain: Terrain::new(dem),
+            atmosphere: Atmosphere::new(sky.linke_turbidity),
+            albedo: sky.albedo,
+        }
+    }
+
+    pub(crate) fn totals_of_day(
         &self,
+        sun: &SunOfDay,
         cell: (usize, usize),
         place: &CellOnEarth,
         surface: &Surface,
     ) -> CellTotals {
         let elevation = f64::from(self.terrain.heights[cell.0 * self.terrain.width + cell.1]);
         let pressure_ratio = (-elevation / 8434.5).exp();
-        let sun = SunOfDay::at_noon(self.days_since_2000, place.longitude_degrees);
         let (sin_latitude, cos_latitude) = place.latitude_degrees.to_radians().sin_cos();
         let sunset = sun.sunset_hour_angle(sin_latitude, cos_latitude);
         let steps = (2.0 * sunset * HOURS_PER_RADIAN / LONGEST_TIME_STEP_HOURS).ceil();
@@ -476,19 +569,15 @@ impl Day<'_> {
             sun_hours: 0.0,
         };
         for step in 0..steps as usize {
-            let (sin_hour, cos_hour) = (step_angle * (step as f64 + 0.5) - sunset).sin_cos();
-            let toward_sun = [
-                -sun.cos_declination * sin_hour,
-                cos_latitude * sun.sin_declination - sin_latitude * sun.cos_declination * cos_hour,
-                sin_latitude * sun.sin_declination + cos_latitude * sun.cos_declination * cos_hour,
-            ];
+            let hour_angle = step_angle * (step as f64 + 0.5) - sunset;
+            let toward_sun = sun.direction(hour_angle, sin_latitude, cos_latitude);
             let sin_altitude = toward_sun[2];
             let sin_incidence = surface.cosine_to(&toward_sun);
             let diffuse = self.atmosphere.diffuse_transmittance(sin_altitude);
             let faces_sun = sin_incidence > 0.0;
             let sunbeam = self.terrain.sunbeam(cell, place, toward_sun);
             let is_shaded = if faces_sun {
-                sunbeam.starts_below_the_ground() || sunbeam.is_blocked_from(1)
+                sunbeam.is_blocked()
             } else {
                 sunbeam.is_blocked_from(sunbeam.first_step_out_of_the_hillside())
             };
@@ -526,44 +615,56 @@ pub fn daily_sun<E: Send>(
     sky: ClearSky,
     place_of: impl Fn(usize, usize) -> Result<CellOnEarth, E> + Sync,
 ) -> Result<DailySun, E> {
+    let lit = LitTerrain::new(dem, sky);
+    let [watt_hours_per_square_metre, direct_sun_hours] =
+        sun_on_cells(dem, place_of, |cell, place, surface| {
+            let coordinates = SolarCoordinates::at_noon(days_since_2000, place.longitude_degrees);
+            let totals = lit.totals_of_day(&SunOfDay::of(&coordinates), cell, place, surface);
+            [totals.watt_hours, totals.sun_hours]
+        })?;
+    Ok(DailySun {
+        watt_hours_per_square_metre,
+        direct_sun_hours,
+    })
+}
+
+pub(crate) fn sun_on_cells<E: Send, const BANDS: usize>(
+    dem: &Raster,
+    place_of: impl Fn(usize, usize) -> Result<CellOnEarth, E> + Sync,
+    values_of: impl Fn((usize, usize), &CellOnEarth, &Surface) -> [f64; BANDS] + Sync,
+) -> Result<[Raster; BANDS], E> {
     let (width, height) = (dem.width(), dem.height());
-    let mut result = DailySun {
-        watt_hours_per_square_metre: Raster::new(width, height, dem.cell_size, dem.nodata),
-        direct_sun_hours: Raster::new(width, height, dem.cell_size, dem.nodata),
-    };
+    let mut result = [(); BANDS].map(|()| Raster::new(width, height, dem.cell_size, dem.nodata));
     if width < 3 || height < 3 {
         return Ok(result);
     }
-    let terrain = Terrain::new(dem);
-    let day = Day {
-        terrain: &terrain,
-        days_since_2000,
-        atmosphere: Atmosphere::new(sky.linke_turbidity),
-        albedo: sky.albedo,
-    };
-    let energy_rows = result
-        .watt_hours_per_square_metre
-        .data_mut()
-        .chunks_mut(width);
-    let hours_rows = result.direct_sun_hours.data_mut().chunks_mut(width);
-    let rows = energy_rows
-        .zip(hours_rows)
-        .enumerate()
+    let mut rows_of_bands = result
+        .each_mut()
+        .map(|band| band.data_mut().chunks_mut(width));
+    let rows = (0..height)
+        .map(|row| {
+            let bands = rows_of_bands.each_mut();
+            (
+                row,
+                bands.map(|rows| rows.next().expect("every band has the rows of the dem")),
+            )
+        })
         .skip(1)
         .take(height - 2);
     let rows = Mutex::new(rows);
     let compute_rows = || {
         loop {
-            let Some((row, (energy, hours))) = rows.lock().unwrap().next() else {
+            let Some((row, mut bands)) = rows.lock().unwrap().next() else {
                 return Ok(());
             };
             for column in 1..width - 1 {
                 let Some((place, surface)) = surface_at(dem, row, column, &place_of)? else {
                     continue;
                 };
-                let totals = day.cell_totals((row, column), &place, &surface);
-                energy[column] = totals.watt_hours;
-                hours[column] = totals.sun_hours;
+                let values = values_of((row, column), &place, &surface);
+                for (band, value) in bands.iter_mut().zip(values) {
+                    band[column] = value;
+                }
             }
         }
     };
@@ -642,7 +743,7 @@ mod tests {
     #[test]
     fn the_sun_stands_where_the_published_example_puts_it() {
         // meeus, astronomical algorithms, example 25.a, 0 hours on 13 october 1992, which is noon at 180 degrees east
-        let sun = SunOfDay::at_noon(-2636, 180.0);
+        let sun = SunOfDay::of(&SolarCoordinates::at_noon(-2636, 180.0));
         let declination = sun.sin_declination.asin().to_degrees();
         assert!((declination + 7.78507).abs() < 0.01, "{declination}");
         let astronomical_units = (SOLAR_CONSTANT / sun.irradiance_above_atmosphere).sqrt();

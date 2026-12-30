@@ -19,6 +19,7 @@ mod geomorphon;
 mod geotiff;
 pub mod grib;
 mod height_above_drainage;
+mod horizon;
 mod hydrology;
 mod landslide_rain;
 mod least_cost;
@@ -32,6 +33,7 @@ mod runoff;
 mod series;
 mod smooth_terrain;
 mod solar;
+mod solar_period;
 mod storm_runoff;
 mod streams;
 mod suitability;
@@ -77,6 +79,7 @@ pub use geotiff_reader::{
     Georeferencing, Nodata, RASTER_PIXEL_IS_AREA, RpcCoefficients, Sample, SampleFormat,
 };
 pub use height_above_drainage::height_above_drainage;
+pub use horizon::{Horizon, PointOnTerrain, SunPath};
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use landslide_rain::{HillsideSoil, SlopeStability, SlopeState, landslide_rain};
 pub use least_cost::{GridCell, LeastCosts, cumulative_cost, walking_time};
@@ -98,6 +101,7 @@ pub use solar::{
     CellOnEarth, ClearSky, DailySun, GroundOffset, SunOnSlopes, SunPosition, daily_sun,
     sun_on_slopes,
 };
+pub use solar_period::{MOST_SUNS_OF_A_PERIOD, solar_energy_of_period};
 pub use storm_runoff::{curve_number_runoff_mm, kirpich_minutes, watershed_lag_minutes};
 pub use streams::{StreamNetwork, StreamPiece, StreamSize, flow_path, path_length, stream_basins};
 pub use suitability::{Criterion, RuledOutValues, Scoring, check_criteria, suitability};
