@@ -4,6 +4,7 @@
 //! where every cell would come back as its own square.
 
 use crate::Raster;
+use crate::patches::{Connectedness, NO_PATCH, PatchLabels, label_patches};
 use std::collections::HashMap;
 
 /// One connected run of equal-valued cells.
@@ -17,8 +18,6 @@ pub struct RegionPolygon {
 /// Cell-corner grid position, so ring vertices compare and hash exactly.
 type Vertex = (usize, usize);
 
-const UNSET: usize = usize::MAX;
-
 /// Polygonize a raster with 4-connected regions of exactly equal value.
 /// Nodata cells belong to no region and bound the ones around them.
 pub fn polygonize(raster: &Raster) -> Vec<RegionPolygon> {
@@ -28,11 +27,14 @@ pub fn polygonize(raster: &Raster) -> Vec<RegionPolygon> {
         return Vec::new();
     }
 
-    let (labels, values) = label_regions(raster);
+    let PatchLabels {
+        patches: labels,
+        values,
+    } = label_patches(raster, Connectedness::Four);
     let mut edges: Vec<Vec<(Vertex, Vertex)>> = vec![Vec::new(); values.len()];
     for i in 0..w * h {
         let id = labels[i];
-        if id == UNSET {
+        if id == NO_PATCH {
             continue;
         }
         let (r, c) = (i / w, i % w);
@@ -45,16 +47,16 @@ pub fn polygonize(raster: &Raster) -> Vec<RegionPolygon> {
         };
         // clockwise in a y-down grid, so an outer ring encloses positive area
         if !same(r as isize - 1, c as isize) {
-            edges[id].push(((c, r), (c + 1, r)));
+            edges[id as usize].push(((c, r), (c + 1, r)));
         }
         if !same(r as isize, c as isize + 1) {
-            edges[id].push(((c + 1, r), (c + 1, r + 1)));
+            edges[id as usize].push(((c + 1, r), (c + 1, r + 1)));
         }
         if !same(r as isize + 1, c as isize) {
-            edges[id].push(((c + 1, r + 1), (c, r + 1)));
+            edges[id as usize].push(((c + 1, r + 1), (c, r + 1)));
         }
         if !same(r as isize, c as isize - 1) {
-            edges[id].push(((c, r + 1), (c, r)));
+            edges[id as usize].push(((c, r + 1), (c, r)));
         }
     }
 
@@ -76,64 +78,6 @@ pub fn polygonize(raster: &Raster) -> Vec<RegionPolygon> {
         }
     }
     out
-}
-
-/// Flood fill 4-connected cells of equal value, returning a region id per cell
-/// and each region's value.
-fn label_regions(raster: &Raster) -> (Vec<usize>, Vec<f64>) {
-    let w = raster.width();
-    let h = raster.height();
-    let mut labels = vec![UNSET; w * h];
-    let mut values = Vec::new();
-
-    for start in 0..w * h {
-        if labels[start] != UNSET {
-            continue;
-        }
-        let value = raster.get(start / w, start % w).unwrap();
-        if raster.is_nodata(value) {
-            continue;
-        }
-        let id = values.len();
-        values.push(value);
-        labels[start] = id;
-
-        let mut stack = vec![start];
-        while let Some(i) = stack.pop() {
-            let (r, c) = (i / w, i % w);
-            let mut neighbors = [0usize; 4];
-            let mut n = 0;
-            if r > 0 {
-                neighbors[n] = i - w;
-                n += 1;
-            }
-            if r + 1 < h {
-                neighbors[n] = i + w;
-                n += 1;
-            }
-            if c > 0 {
-                neighbors[n] = i - 1;
-                n += 1;
-            }
-            if c + 1 < w {
-                neighbors[n] = i + 1;
-                n += 1;
-            }
-            for &ni in &neighbors[..n] {
-                if labels[ni] != UNSET {
-                    continue;
-                }
-                // a nodata neighbour never matches: NaN compares unequal to
-                // itself, and a sentinel differs from any region's value
-                if raster.get(ni / w, ni % w).unwrap() != value {
-                    continue;
-                }
-                labels[ni] = id;
-                stack.push(ni);
-            }
-        }
-    }
-    (labels, values)
 }
 
 fn direction(a: Vertex, b: Vertex) -> (isize, isize) {

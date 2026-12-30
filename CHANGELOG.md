@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-30: `label_patches`, `measure_patches`, `PatchStatistics` and `ClassDiversity` give the patches of a raster of classes with their size, perimeter, shape and distance to the nearest patch of their class, and the diversity of the classes. `FocalStat` has `Richness`, `Shannon`, `Simpson` and `Pielou`.
+- 2026-12-30: `forest_fragmentation` classifies forest cells as interior, perforated, edge, transitional, patch or undetermined after Riitters and others.
 - 2026-12-30: `fire_spread` gives the rate, heading and eccentricity of a surface fire from a DEM, the 53 standard fuel models, wind and fuel moisture. `fire_arrival_minutes` gives the minutes it needs to each cell, and `LeastCosts::path_to` its way.
 - 2026-12-30: `PointOnTerrain` gives the horizon and the sun of one cell of a DEM: the height of the horizon in a direction, how far the heights reach there, and when the sun is above the terrain on a date. `solar_energy_of_period` sums the clear sky energy of all days between two dates from at most 13 declinations of the sun.
 - 2026-12-30: `water_hollows` gives the area, volume, greatest depth, water level and spill cell of each depression of a DEM, full to the point where it spills over, and `height_gaps` the areas without heights and the volume of the hollow each one empties.

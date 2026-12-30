@@ -2,7 +2,7 @@
 //! which is how a noisy grid gets smoothed, a classified one gets its majority
 //! filter, and local relief gets measured.
 
-use crate::{CellBlock, Raster};
+use crate::{CellBlock, ClassDiversity, Raster};
 
 /// Which summary a focal pass reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,11 @@ pub enum FocalStat {
     Majority,
     /// max - min, the local relief
     Range,
+    // the measures of ClassDiversity
+    Richness,
+    Shannon,
+    Simpson,
+    Pielou,
 }
 
 /// Window shape at a given radius.
@@ -58,6 +63,14 @@ pub fn focal_stats(raster: &Raster, radius: usize, shape: Neighborhood, stat: Fo
         FocalStat::Median => ranked_windows(raster, &half_widths, &whole, RankSet::median),
         FocalStat::Majority => {
             ranked_windows(raster, &half_widths, &whole, RankCounts::most_common_value)
+        }
+        FocalStat::Richness => {
+            class_windows(raster, &half_widths, &whole, |found| found.classes as f64)
+        }
+        FocalStat::Shannon => class_windows(raster, &half_widths, &whole, |found| found.shannon),
+        FocalStat::Simpson => class_windows(raster, &half_widths, &whole, |found| found.simpson),
+        FocalStat::Pielou => {
+            class_windows(raster, &half_widths, &whole, |found| found.pielou_evenness)
         }
     }
 }
@@ -344,6 +357,59 @@ impl RankedWindow for RankCounts {
     }
 }
 
+struct ClassCounts {
+    cells_of_rank: Vec<u64>,
+    // ranks with a cell in the window, in order
+    present: Vec<usize>,
+}
+
+impl RankedWindow for ClassCounts {
+    const EQUAL_VALUES_SHARE_A_RANK: bool = true;
+
+    fn with_ranks(ranks: usize) -> ClassCounts {
+        ClassCounts {
+            cells_of_rank: vec![0; ranks],
+            present: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, rank: usize) {
+        self.cells_of_rank[rank] += 1;
+        if self.cells_of_rank[rank] == 1 {
+            let place = self.present.partition_point(|other| *other < rank);
+            self.present.insert(place, rank);
+        }
+    }
+
+    fn remove(&mut self, rank: usize) {
+        self.cells_of_rank[rank] -= 1;
+        if self.cells_of_rank[rank] == 0 {
+            let place = self.present.partition_point(|other| *other < rank);
+            self.present.remove(place);
+        }
+    }
+}
+
+fn class_windows(
+    raster: &Raster,
+    half_widths: &[usize],
+    cells: &CellBlock,
+    measure: impl Fn(ClassDiversity) -> f64,
+) -> Raster {
+    ranked_windows(
+        raster,
+        half_widths,
+        cells,
+        |window: &mut ClassCounts, _, _| {
+            let cells = window
+                .present
+                .iter()
+                .map(|rank| window.cells_of_rank[*rank]);
+            measure(ClassDiversity::of(cells))
+        },
+    )
+}
+
 pub(crate) fn ranked_windows<W: RankedWindow>(
     raster: &Raster,
     half_widths: &[usize],
@@ -539,7 +605,7 @@ mod tests {
         raster(width, height, cells)
     }
 
-    const EVERY_STAT: [FocalStat; 8] = [
+    const EVERY_STAT: [FocalStat; 12] = [
         FocalStat::Min,
         FocalStat::Max,
         FocalStat::Mean,
@@ -548,6 +614,10 @@ mod tests {
         FocalStat::Median,
         FocalStat::Majority,
         FocalStat::Range,
+        FocalStat::Richness,
+        FocalStat::Shannon,
+        FocalStat::Simpson,
+        FocalStat::Pielou,
     ];
 
     fn stat_of_sorted(cells: &[f64], stat: FocalStat) -> f64 {
@@ -555,7 +625,16 @@ mod tests {
         let sum: f64 = cells.iter().sum();
         let mean = sum / count as f64;
         let times = |value: f64| cells.iter().filter(|cell| **cell == value).count();
+        // each of the cells of a class adds its part of the sum of the class
+        let share = |cell: &f64| times(*cell) as f64 / count as f64;
+        let richness: f64 = cells.iter().map(|cell| 1.0 / times(*cell) as f64).sum();
+        let shannon = -cells.iter().map(|cell| share(cell).ln()).sum::<f64>() / count as f64;
         match stat {
+            FocalStat::Richness => richness,
+            FocalStat::Shannon => shannon,
+            FocalStat::Simpson => 1.0 - cells.iter().map(share).sum::<f64>() / count as f64,
+            FocalStat::Pielou if richness < 1.5 => 0.0,
+            FocalStat::Pielou => shannon / richness.ln(),
             FocalStat::Min => cells[0],
             FocalStat::Max => cells[count - 1],
             FocalStat::Range => cells[count - 1] - cells[0],

@@ -15,6 +15,7 @@ mod drainage;
 mod error;
 mod flood;
 mod focal;
+mod forest_fragmentation;
 mod fuel_models;
 mod geomorphon;
 mod geotiff;
@@ -26,6 +27,7 @@ mod landslide_rain;
 mod least_cost;
 mod ls_factor;
 mod pairwise_weights;
+mod patches;
 mod plant_water_use;
 mod polygonize;
 mod raster;
@@ -72,6 +74,7 @@ pub use drainage::{breach_depressions, multiple_flow_accumulation};
 pub use error::Error;
 pub use flood::flood_depth;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
+pub use forest_fragmentation::{ForestFragment, NO_FOREST, forest_fragmentation};
 pub use fuel_models::fuel_model_codes;
 pub use geomorphon::{Landform, geomorphon};
 pub use geotiff::{
@@ -88,6 +91,10 @@ pub use landslide_rain::{HillsideSoil, SlopeStability, SlopeState, landslide_rai
 pub use least_cost::{GridCell, LeastCosts, cumulative_cost, walking_time};
 pub use ls_factor::ls_factor;
 pub use pairwise_weights::{MOST_COMPARED, PairwiseWeights, pairwise_weights};
+pub use patches::{
+    ClassDiversity, Connectedness, NO_PATCH, Patch, PatchLabels, PatchStatistics, label_patches,
+    measure_patches,
+};
 pub use plant_water_use::{
     DayAndLatitude, DayOfWeather, hargreaves_evapotranspiration, vapour_pressure_of_mean_humidity,
 };
