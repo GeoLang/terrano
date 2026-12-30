@@ -23,6 +23,7 @@ mod geomorphon;
 mod geotiff;
 pub mod grib;
 mod height_above_drainage;
+mod heights_from_contours;
 mod horizon;
 mod hydrology;
 mod landslide_rain;
@@ -91,6 +92,7 @@ pub use geotiff_reader::{
     Georeferencing, Nodata, RASTER_PIXEL_IS_AREA, RpcCoefficients, Sample, SampleFormat,
 };
 pub use height_above_drainage::height_above_drainage;
+pub use heights_from_contours::{GridPlace, HeightLine, SpotHeight, heights_from_contours};
 pub use horizon::{Horizon, PointOnTerrain, SunPath};
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use landslide_rain::{HillsideSoil, SlopeStability, SlopeState, landslide_rain};
