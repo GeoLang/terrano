@@ -30,6 +30,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **Basin above a point**: `nearest_stream` finds the stream cell nearest to a point, `basin_above` the cells that drain through it with their longest flow path, and whether the basin reaches the edge, and `basin_relief` its mean slope, mean height and height curve
 - **Stream lines**: `StreamNetwork::pieces` cuts the streams at their junctions, with the Strahler, Shreve and Horton order of each piece and the piece it flows into, `stream_basins` labels the ground of each piece with its place in the list, counted from 1, and `flow_path` follows the water down from a cell
 - **Storm runoff**: `curve_number_runoff_mm` is the NRCS curve number method, `kirpich_minutes` and `watershed_lag_minutes` give a time of concentration
+- **Suitability**: `suitability` brings bands to scores from 0 to 1, by a straight line, a good range or a table of classes, and gives their weighted mean, with no value where a band is ruled out or has no value. `pairwise_weights` gives weights from pairwise comparisons after Saaty (1980), with their consistency ratio and the comparison that fits the others least
+- **Best areas**: `best_areas` gives the connected cells over a score, or over the highest score that gives a wanted number of cells, without the patches that are too small, ranked by their mean score
 - **Flood depth**: `flood_depth` gives the water depth of the cells below a level that are connected to given cells
 - **Map algebra**: unary (add, multiply, sqrt, abs, log) and binary (add, subtract, multiply, divide, min, max) operations
 - **Reclassification**: value ranges mapped to class values

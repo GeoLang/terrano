@@ -6,6 +6,7 @@
 mod algebra;
 mod banded;
 mod basin;
+mod best_areas;
 mod cog;
 mod contour;
 mod curvature;
@@ -21,6 +22,7 @@ mod height_above_drainage;
 mod hydrology;
 mod least_cost;
 mod ls_factor;
+mod pairwise_weights;
 mod polygonize;
 mod raster;
 mod rasterize;
@@ -29,6 +31,7 @@ mod series;
 mod solar;
 mod storm_runoff;
 mod streams;
+mod suitability;
 mod terrain;
 mod timeseries;
 mod viewshed;
@@ -41,6 +44,7 @@ pub use basin::{
     Basin, BasinRelief, HEIGHT_CURVE_POINTS, NearestStream, StreamSearch, basin_above,
     basin_relief, nearest_stream,
 };
+pub use best_areas::{AreaGoal, BestArea, BestAreas, best_areas};
 pub use cog::{
     CogParams, CogReader, CogTile, Compression, EncodedTile, MaskedBands, Overview, Predictor,
     RangeRead, cog_tile_order, encoded_mask_tile, encoded_tile, extract_tile, generate_overviews,
@@ -65,6 +69,7 @@ pub use height_above_drainage::height_above_drainage;
 pub use hydrology::{flow_accumulation, flow_direction};
 pub use least_cost::{GridCell, LeastCosts, cumulative_cost, walking_time};
 pub use ls_factor::ls_factor;
+pub use pairwise_weights::{MOST_COMPARED, PairwiseWeights, pairwise_weights};
 pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;
@@ -79,6 +84,7 @@ pub use solar::{
 };
 pub use storm_runoff::{curve_number_runoff_mm, kirpich_minutes, watershed_lag_minutes};
 pub use streams::{StreamNetwork, StreamPiece, StreamSize, flow_path, path_length, stream_basins};
+pub use suitability::{Criterion, RuledOutValues, Scoring, check_criteria, suitability};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,
