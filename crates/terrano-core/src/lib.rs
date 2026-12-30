@@ -34,7 +34,9 @@ mod solar;
 mod storm_runoff;
 mod streams;
 mod suitability;
+mod summed_area;
 mod terrain;
+mod terrain_position;
 mod timeseries;
 mod viewshed;
 mod watershed;
@@ -54,7 +56,9 @@ pub use cog::{
     typed_tile_bytes, write_cog, write_cog_bands, write_cog_encoded_tiles, write_cog_tiles,
 };
 pub use contour::{ContourLine, ContourVertex, contours, fill_sinks};
-pub use curvature::{profile_curvature, tangential_curvature};
+pub use curvature::{
+    fitted_profile_curvature, fitted_tangential_curvature, profile_curvature, tangential_curvature,
+};
 pub use despeckle::{DespeckleFilter, despeckle};
 pub use drainage::{breach_depressions, multiple_flow_accumulation};
 pub use error::Error;
@@ -90,9 +94,13 @@ pub use solar::{
 pub use storm_runoff::{curve_number_runoff_mm, kirpich_minutes, watershed_lag_minutes};
 pub use streams::{StreamNetwork, StreamPiece, StreamSize, flow_path, path_length, stream_basins};
 pub use suitability::{Criterion, RuledOutValues, Scoring, check_criteria, suitability};
+pub use summed_area::{CellBlock, WindowReach};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,
+};
+pub use terrain_position::{
+    LargestDeviation, SlopePosition, height_percentile, largest_deviation, slope_position,
 };
 pub use timeseries::{GapFill, GapFilled};
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};

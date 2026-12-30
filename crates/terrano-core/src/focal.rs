@@ -2,9 +2,7 @@
 //! which is how a noisy grid gets smoothed, a classified one gets its majority
 //! filter, and local relief gets measured.
 
-use std::ops::Range;
-
-use crate::Raster;
+use crate::{CellBlock, Raster};
 
 /// Which summary a focal pass reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +38,10 @@ pub fn focal_stats(raster: &Raster, radius: usize, shape: Neighborhood, stat: Fo
             Neighborhood::Circle => (radius.pow(2) - window_row.abs_diff(radius).pow(2)).isqrt(),
         })
         .collect();
+    let whole = CellBlock {
+        columns: 0..raster.width(),
+        rows: 0..raster.height(),
+    };
     match stat {
         FocalStat::Min => combined_windows(raster, &half_widths, |cells: Extremes| cells.lowest),
         FocalStat::Max => combined_windows(raster, &half_widths, |cells: Extremes| cells.highest),
@@ -53,8 +55,10 @@ pub fn focal_stats(raster: &Raster, radius: usize, shape: Neighborhood, stat: Fo
         FocalStat::Std => combined_windows(raster, &half_widths, |cells: Deviations| {
             (cells.squares / cells.count).sqrt()
         }),
-        FocalStat::Median => ranked_windows::<RankSet>(raster, &half_widths),
-        FocalStat::Majority => ranked_windows::<RankCounts>(raster, &half_widths),
+        FocalStat::Median => ranked_windows(raster, &half_widths, &whole, RankSet::median),
+        FocalStat::Majority => {
+            ranked_windows(raster, &half_widths, &whole, RankCounts::most_common_value)
+        }
     }
 }
 
@@ -202,15 +206,14 @@ fn combined_windows<S: CellSummary>(
     result
 }
 
-trait RankedWindow {
+pub(crate) trait RankedWindow {
     const EQUAL_VALUES_SHARE_A_RANK: bool;
     fn with_ranks(ranks: usize) -> Self;
     fn add(&mut self, rank: usize);
     fn remove(&mut self, rank: usize);
-    fn statistic(&mut self, value_of_rank: &[f64]) -> f64;
 }
 
-struct RankSet {
+pub(crate) struct RankSet {
     words: Vec<u64>,
     count: usize,
     word: usize,
@@ -238,6 +241,31 @@ impl RankSet {
         }
         self.word * 64 + bits.trailing_zeros() as usize
     }
+
+    fn median(&mut self, value_of_rank: &[f64], _value: f64) -> f64 {
+        let middle = self.count / 2;
+        if self.count.is_multiple_of(2) {
+            let below = value_of_rank[self.nth_rank(middle - 1)];
+            (below + value_of_rank[self.nth_rank(middle)]) / 2.0
+        } else {
+            value_of_rank[self.nth_rank(middle)]
+        }
+    }
+
+    pub(crate) fn percent_below(&mut self, value_of_rank: &[f64], value: f64) -> f64 {
+        let rank = value_of_rank.partition_point(|lower| *lower < value);
+        while self.word > rank / 64 {
+            self.word -= 1;
+            self.count_before_word -= self.words[self.word].count_ones() as usize;
+        }
+        while self.word < rank / 64 {
+            self.count_before_word += self.words[self.word].count_ones() as usize;
+            self.word += 1;
+        }
+        let lower_bits = self.words[self.word] & ((1 << (rank % 64)) - 1);
+        let below = self.count_before_word + lower_bits.count_ones() as usize;
+        100.0 * below as f64 / self.count as f64
+    }
 }
 
 impl RankedWindow for RankSet {
@@ -263,16 +291,6 @@ impl RankedWindow for RankSet {
         self.count -= 1;
         self.count_before_word -= usize::from(rank / 64 < self.word);
     }
-
-    fn statistic(&mut self, value_of_rank: &[f64]) -> f64 {
-        let middle = self.count / 2;
-        if self.count.is_multiple_of(2) {
-            let below = value_of_rank[self.nth_rank(middle - 1)];
-            (below + value_of_rank[self.nth_rank(middle)]) / 2.0
-        } else {
-            value_of_rank[self.nth_rank(middle)]
-        }
-    }
 }
 
 struct RankCounts {
@@ -292,6 +310,17 @@ impl RankCounts {
             largest = largest.max(self.largest_count_below[node ^ 1]);
             node /= 2;
         }
+    }
+
+    fn most_common_value(&mut self, value_of_rank: &[f64], _value: f64) -> f64 {
+        let mut node = 1;
+        while node < self.first_leaf {
+            node *= 2;
+            if self.largest_count_below[node] != self.largest_count_below[1] {
+                node += 1;
+            }
+        }
+        value_of_rank[node - self.first_leaf]
     }
 }
 
@@ -313,46 +342,53 @@ impl RankedWindow for RankCounts {
     fn remove(&mut self, rank: usize) {
         self.set_count(rank, self.largest_count_below[self.first_leaf + rank] - 1);
     }
-
-    fn statistic(&mut self, value_of_rank: &[f64]) -> f64 {
-        let mut node = 1;
-        while node < self.first_leaf {
-            node *= 2;
-            if self.largest_count_below[node] != self.largest_count_below[1] {
-                node += 1;
-            }
-        }
-        value_of_rank[node - self.first_leaf]
-    }
 }
 
-fn ranked_windows<W: RankedWindow>(raster: &Raster, half_widths: &[usize]) -> Raster {
+pub(crate) fn ranked_windows<W: RankedWindow>(
+    raster: &Raster,
+    half_widths: &[usize],
+    cells: &CellBlock,
+    statistic: impl Fn(&mut W, &[f64], f64) -> f64,
+) -> Raster {
     // blocks of 32 and 64 cells a side took from 20 % less to 45 % more time at radius 1 to 50
     const SMALLEST_BLOCK_SIDE: usize = 128;
     let (width, height) = (raster.width(), raster.height());
-    let block_side = half_widths.len().max(SMALLEST_BLOCK_SIDE);
+    let window_columns = 2 * widest_half(half_widths) + 1;
+    let block_side = half_widths
+        .len()
+        .max(window_columns)
+        .max(SMALLEST_BLOCK_SIDE);
     let mut result = Raster::new(width, height, raster.cell_size, raster.nodata);
-    for first_row in (0..height).step_by(block_side) {
-        for first_column in (0..width).step_by(block_side) {
-            let rows = first_row..height.min(first_row + block_side);
-            let columns = first_column..width.min(first_column + block_side);
-            rank_windows_of_block::<W>(raster, half_widths, rows, columns, &mut result);
+    for first_row in cells.rows.clone().step_by(block_side) {
+        for first_column in cells.columns.clone().step_by(block_side) {
+            let block = CellBlock {
+                columns: first_column..cells.columns.end.min(first_column + block_side),
+                rows: first_row..cells.rows.end.min(first_row + block_side),
+            };
+            rank_windows_of_block(raster, half_widths, block, &statistic, &mut result);
         }
     }
     result
 }
 
+fn widest_half(half_widths: &[usize]) -> usize {
+    half_widths.iter().copied().max().unwrap_or(0)
+}
+
 fn rank_windows_of_block<W: RankedWindow>(
     raster: &Raster,
     half_widths: &[usize],
-    rows: Range<usize>,
-    columns: Range<usize>,
+    block: CellBlock,
+    statistic: &impl Fn(&mut W, &[f64], f64) -> f64,
     result: &mut Raster,
 ) {
+    let CellBlock { columns, rows } = block;
     let radius = half_widths.len() / 2;
+    let column_radius = widest_half(half_widths);
     let width = raster.width();
     let read_rows = rows.start.saturating_sub(radius)..raster.height().min(rows.end + radius);
-    let read_columns = columns.start.saturating_sub(radius)..width.min(columns.end + radius);
+    let read_columns =
+        columns.start.saturating_sub(column_radius)..width.min(columns.end + column_radius);
 
     let mut sorted: Vec<(f64, usize)> = read_rows
         .clone()
@@ -383,24 +419,25 @@ fn rank_windows_of_block<W: RankedWindow>(
                 )
             })
             .collect();
-        for column_and_radius in read_columns.start..columns.end + radius {
+        for column_and_radius in read_columns.start..columns.end + column_radius {
             let step = column_and_radius - read_columns.start;
             for (ranks, half_width) in &window_rows {
-                let entering = (step + half_width).checked_sub(radius);
+                let entering = (step + half_width).checked_sub(column_radius);
                 if let Some(&Some(rank)) = entering.and_then(|column| ranks.get(column)) {
                     window.add(rank as usize);
                 }
-                let leaving = step.checked_sub(radius + half_width + 1);
+                let leaving = step.checked_sub(column_radius + half_width + 1);
                 if let Some(&Some(rank)) = leaving.and_then(|column| ranks.get(column)) {
                     window.remove(rank as usize);
                 }
             }
-            if column_and_radius < columns.start + radius {
+            if column_and_radius < columns.start + column_radius {
                 continue;
             }
-            let cell = row * width + column_and_radius - radius;
-            if !raster.is_nodata(raster.data()[cell]) {
-                result.data_mut()[cell] = window.statistic(&value_of_rank);
+            let cell = row * width + column_and_radius - column_radius;
+            let value = raster.data()[cell];
+            if !raster.is_nodata(value) {
+                result.data_mut()[cell] = statistic(&mut window, &value_of_rank, value);
             }
         }
     }

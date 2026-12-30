@@ -10,8 +10,9 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 ## Features
 
 - **Terrain analysis**: hillshade (0 to 255), slope in degrees and aspect in degrees clockwise from north, all from Horn's 3x3 gradient. `slope_with_spacing` and its siblings take separate x and y cell sizes
-- **Curvature**: `profile_curvature` down the slope and `tangential_curvature` across it, per map unit, convex positive
+- **Curvature**: `profile_curvature` down the slope and `tangential_curvature` across it, per map unit, convex positive, from 3x3 cells or fitted to a window of any size (Wood 1996)
 - **Landforms**: `geomorphon` classifies a DEM into the ten landforms of Jasiewicz and Stepinski (2013), from the ground in eight directions out to a search distance
+- **Terrain position**: `largest_deviation` gives how far a cell is from the mean height around it, in standard deviations, and the window size where that is largest (Lindsay and others 2015). `slope_position` has the six classes of Weiss (2001), `height_percentile` the share of lower cells. Summed area tables of whole numbers give the same result in every cut of a raster
 - **Contours**: lines at a given interval and base, segments joined into connected lines. Each vertex is a cell plus the fraction of the way to its neighbour's center, so windows of one raster sharing an edge put a crossing on it at the same place
 - **Viewshed**: line-of-sight visibility from an observer cell with the curvature of the earth and refraction, ray cast to every cell inside a radius
 - **Least cost paths**: `cumulative_cost` accumulates a cost raster outwards from start cells and `walking_time` the seconds a walker takes over a DEM in metres, by Naismith's rule with Langmuir's correction for descents. `LeastCosts::path_to` gives the cells of the cheapest path. Dijkstra's search over 16 moves, with nodata as a barrier

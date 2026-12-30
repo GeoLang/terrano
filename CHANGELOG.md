@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-30: `largest_deviation`, `slope_position` and `height_percentile` say where a cell lies in the ground around it, over windows of any size. `fitted_profile_curvature` and `fitted_tangential_curvature` fit a quadratic surface to a window, after Wood.
 - 2026-12-30: `smooth_terrain` takes the noise out of a DEM and keeps its ditches, banks and ridges, after `FeaturePreservingSmoothing` of WhiteboxTools.
 - 2026-12-30: `suitability` gives scores from 0 to 1 for several bands and their weighted mean, with no score where a band is ruled out or has no value. `pairwise_weights` gives weights from pairwise comparisons after Saaty with their consistency ratio, and `best_areas` the connected cells over a score or for a wanted total, ranked by mean score.
 - 2026-12-30: `wetness_index` gives the logarithm of the area drained per metre of contour over the slope. `landslide_rain` gives the steady rain at which the soil of a `HillsideSoil` slides, after Montgomery and Dietrich.
