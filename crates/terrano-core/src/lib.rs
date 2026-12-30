@@ -32,6 +32,7 @@ mod pairwise_weights;
 mod patches;
 mod plant_water_use;
 mod polygonize;
+mod raise_walls;
 mod raster;
 mod rasterize;
 mod runoff;
@@ -103,6 +104,7 @@ pub use plant_water_use::{
     DayAndLatitude, DayOfWeather, hargreaves_evapotranspiration, vapour_pressure_of_mean_humidity,
 };
 pub use polygonize::{RegionPolygon, polygonize};
+pub use raise_walls::{Crest, Wall, raise_walls};
 pub use raster::Raster;
 pub use rasterize::rasterize;
 pub use runoff::{Runoff, Storm, estimated_runoff_cell_steps, runoff};

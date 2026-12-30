@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-30: `raise_walls` puts walls along lines into a DEM, by a height above the ground or up to a level, without gaps at the corners of cells.
 - 2026-12-30: `carve_lines` cuts lines into a DEM so that the ground along them never rises, and `blocked_crossings` gives the height of the dam where a road crosses a stream.
 - 2026-12-30: `label_patches`, `measure_patches`, `PatchStatistics` and `ClassDiversity` give the patches of a raster of classes with their size, perimeter, shape and distance to the nearest patch of their class, and the diversity of the classes. `FocalStat` has `Richness`, `Shannon`, `Simpson` and `Pielou`.
 - 2026-12-30: `forest_fragmentation` classifies forest cells as interior, perforated, edge, transitional, patch or undetermined after Riitters and others.

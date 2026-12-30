@@ -34,12 +34,20 @@ impl CellsUnderLine {
 }
 
 pub(crate) fn cells_under_line(dem: &Raster, corners: &[GridPoint]) -> Vec<usize> {
-    // an even number puts a step of a diagonal line on the corner between four cells
-    const STEPS_PER_CELL: f64 = 3.0;
     let mut line = CellsUnderLine {
         cells: Vec::new(),
         place_of_cell: HashMap::new(),
     };
+    for cell in cells_with_loops(dem, corners) {
+        line.add(cell);
+    }
+    line.cells
+}
+
+pub(crate) fn cells_with_loops(dem: &Raster, corners: &[GridPoint]) -> Vec<usize> {
+    // an even number puts a step of a diagonal line on the corner between four cells
+    const STEPS_PER_CELL: f64 = 3.0;
+    let mut cells = Vec::new();
     let is_past =
         |from: f64, to: f64, cells: usize| from.max(to) < 0.0 || from.min(to) > cells as f64;
     for ends in corners.windows(2) {
@@ -60,11 +68,20 @@ pub(crate) fn cells_under_line(dem: &Raster, corners: &[GridPoint]) -> Vec<usize
             let (column, row) = (column as usize, row as usize);
             let has_height = |height: f64| !dem.is_nodata(height);
             if dem.get(row, column).is_some_and(has_height) {
-                line.add(row * dem.width() + column);
+                cells.push(row * dem.width() + column);
             }
         }
     }
-    line.cells
+    cells
+}
+
+pub(crate) fn offsets_within(width_cells: f64) -> Vec<(isize, isize)> {
+    let radius = width_cells / 2.0;
+    let reach = radius.floor() as isize;
+    (-reach..=reach)
+        .flat_map(|row| (-reach..=reach).map(move |column| (row, column)))
+        .filter(|&(row, column)| ((row * row + column * column) as f64) <= radius * radius)
+        .collect()
 }
 
 fn without_rises(heights: &[f64]) -> Vec<f64> {
@@ -129,12 +146,7 @@ impl CarvedPath {
 
     fn lower_beds(&self, dem: &Raster, beds: &mut [f64], falling: &[f64]) -> Vec<usize> {
         let (columns, rows) = (dem.width() as isize, dem.height() as isize);
-        let radius = self.width_cells / 2.0;
-        let reach = radius.floor() as isize;
-        let around: Vec<(isize, isize)> = (-reach..=reach)
-            .flat_map(|row| (-reach..=reach).map(move |column| (row, column)))
-            .filter(|&(row, column)| ((row * row + column * column) as f64) <= radius * radius)
-            .collect();
+        let around = offsets_within(self.width_cells);
         // cells beside the line get the bed of the nearest cell under it
         let mut nearest: HashMap<usize, (isize, f64)> = HashMap::new();
         for (&cell, &bed) in self.cells.iter().zip(falling) {
