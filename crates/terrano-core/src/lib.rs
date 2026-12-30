@@ -7,6 +7,8 @@ mod algebra;
 mod banded;
 mod basin;
 mod best_areas;
+mod blocked_crossings;
+mod carve_lines;
 mod cog;
 mod contour;
 mod curvature;
@@ -60,6 +62,8 @@ pub use basin::{
     basin_relief, nearest_stream,
 };
 pub use best_areas::{AreaGoal, BestArea, BestAreas, best_areas};
+pub use blocked_crossings::{BlockedCrossing, CrossingSearch, blocked_crossings};
+pub use carve_lines::{GridPoint, LineToCarve, carve_lines};
 pub use cog::{
     CogParams, CogReader, CogTile, Compression, EncodedTile, MaskedBands, Overview, Predictor,
     RangeRead, cog_tile_order, encoded_mask_tile, encoded_tile, extract_tile, generate_overviews,
