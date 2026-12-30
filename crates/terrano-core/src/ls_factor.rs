@@ -41,7 +41,7 @@ pub fn ls_factor(dem: &Raster, drained: &Raster, longest_slope: f64) -> Raster {
     result
 }
 
-fn mean_outflow_step(drained: &Raster, index: usize) -> f64 {
+pub(crate) fn mean_outflow_step(drained: &Raster, index: usize) -> f64 {
     let Some(weights) = outflow_weights(drained, index) else {
         return 0.0;
     };

@@ -20,6 +20,7 @@ mod geotiff;
 pub mod grib;
 mod height_above_drainage;
 mod hydrology;
+mod landslide_rain;
 mod least_cost;
 mod ls_factor;
 mod pairwise_weights;
@@ -36,6 +37,7 @@ mod terrain;
 mod timeseries;
 mod viewshed;
 mod watershed;
+mod wetness_index;
 mod zonal;
 
 pub use algebra::{BinaryOp, UnaryOp, reclassify};
@@ -67,6 +69,7 @@ pub use geotiff_reader::{
 };
 pub use height_above_drainage::height_above_drainage;
 pub use hydrology::{flow_accumulation, flow_direction};
+pub use landslide_rain::{HillsideSoil, SlopeStability, SlopeState, landslide_rain};
 pub use least_cost::{GridCell, LeastCosts, cumulative_cost, walking_time};
 pub use ls_factor::ls_factor;
 pub use pairwise_weights::{MOST_COMPARED, PairwiseWeights, pairwise_weights};
@@ -92,4 +95,5 @@ pub use terrain::{
 pub use timeseries::{GapFill, GapFilled};
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
 pub use watershed::{stream_order, watershed};
+pub use wetness_index::wetness_index;
 pub use zonal::{ZoneStats, zonal_stats};
