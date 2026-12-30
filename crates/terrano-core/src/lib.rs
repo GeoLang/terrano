@@ -42,6 +42,7 @@ mod terrain_position;
 mod timeseries;
 mod two_groups;
 mod viewshed;
+mod water_hollows;
 mod watershed;
 mod wetness_index;
 mod zonal;
@@ -114,6 +115,7 @@ pub use two_groups::{
     FEWEST_CELLS_OF_A_PEAK, GroupOfValues, Histogram, NoWaterFound, TwoGroups, WaterAndLand,
 };
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
+pub use water_hollows::{HeightGap, WaterHollow, WaterHollows, height_gaps, water_hollows};
 pub use watershed::{stream_order, watershed};
 pub use wetness_index::wetness_index;
 pub use zonal::{ZoneStats, zonal_stats};
