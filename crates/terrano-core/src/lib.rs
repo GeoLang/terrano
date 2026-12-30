@@ -29,6 +29,7 @@ mod raster;
 mod rasterize;
 mod runoff;
 mod series;
+mod smooth_terrain;
 mod solar;
 mod storm_runoff;
 mod streams;
@@ -81,6 +82,7 @@ pub use series::{
     Departure, FEWEST_VALUES_BEFORE, FEWEST_VALUES_OF_A_TREND, Season, SeasonLimits, SeriesTrend,
     TrendTest, departure_of, season_of,
 };
+pub use smooth_terrain::{SMOOTH_TERRAIN_REACH_CELLS, smooth_terrain};
 pub use solar::{
     CellOnEarth, ClearSky, DailySun, GroundOffset, SunOnSlopes, SunPosition, daily_sun,
     sun_on_slopes,
