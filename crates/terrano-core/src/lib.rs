@@ -28,6 +28,7 @@ mod runoff;
 mod series;
 mod solar;
 mod storm_runoff;
+mod streams;
 mod terrain;
 mod timeseries;
 mod viewshed;
@@ -77,6 +78,7 @@ pub use solar::{
     sun_on_slopes,
 };
 pub use storm_runoff::{curve_number_runoff_mm, kirpich_minutes, watershed_lag_minutes};
+pub use streams::{StreamNetwork, StreamPiece, StreamSize, flow_path, path_length, stream_basins};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,

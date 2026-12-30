@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-30: `StreamNetwork` cuts streams at their junctions and gives each piece its Strahler, Shreve and Horton order and the piece it flows into. `stream_basins` labels the ground of each piece, and `flow_path` follows the water from a cell.
 - 2026-12-28: `TrendTest`, `departure_of` and `season_of` compute the trend with its significance, the unusual year and the growing season of one cell.
 - 2026-12-28: `nearest_stream`, `basin_above` and `basin_relief` give the basin above a point with its longest flow path, slope and height curve. `curve_number_runoff_mm`, `kirpich_minutes` and `watershed_lag_minutes` are the NRCS curve number method and two times of concentration.
 - 2026-12-27: `sun_on_slopes` gives the cosine of the angle between the sun and each slope of a DEM, and the cells without direct light, for one position of the sun.
