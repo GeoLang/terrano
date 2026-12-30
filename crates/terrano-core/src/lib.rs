@@ -24,6 +24,7 @@ mod landslide_rain;
 mod least_cost;
 mod ls_factor;
 mod pairwise_weights;
+mod plant_water_use;
 mod polygonize;
 mod raster;
 mod rasterize;
@@ -35,9 +36,11 @@ mod storm_runoff;
 mod streams;
 mod suitability;
 mod summed_area;
+mod tasseled_cap;
 mod terrain;
 mod terrain_position;
 mod timeseries;
+mod two_groups;
 mod viewshed;
 mod watershed;
 mod wetness_index;
@@ -78,6 +81,9 @@ pub use landslide_rain::{HillsideSoil, SlopeStability, SlopeState, landslide_rai
 pub use least_cost::{GridCell, LeastCosts, cumulative_cost, walking_time};
 pub use ls_factor::ls_factor;
 pub use pairwise_weights::{MOST_COMPARED, PairwiseWeights, pairwise_weights};
+pub use plant_water_use::{
+    DayAndLatitude, DayOfWeather, hargreaves_evapotranspiration, vapour_pressure_of_mean_humidity,
+};
 pub use polygonize::{RegionPolygon, polygonize};
 pub use raster::Raster;
 pub use rasterize::rasterize;
@@ -95,6 +101,7 @@ pub use storm_runoff::{curve_number_runoff_mm, kirpich_minutes, watershed_lag_mi
 pub use streams::{StreamNetwork, StreamPiece, StreamSize, flow_path, path_length, stream_basins};
 pub use suitability::{Criterion, RuledOutValues, Scoring, check_criteria, suitability};
 pub use summed_area::{CellBlock, WindowReach};
+pub use tasseled_cap::{TASSELED_CAP_BANDS, TasseledCap, TasseledCapSensor, tasseled_cap};
 pub use terrain::{
     CellSpacing, aspect, aspect_with_spacing, hillshade, hillshade_with_spacing, slope,
     slope_with_spacing,
@@ -103,6 +110,9 @@ pub use terrain_position::{
     LargestDeviation, SlopePosition, height_percentile, largest_deviation, slope_position,
 };
 pub use timeseries::{GapFill, GapFilled};
+pub use two_groups::{
+    FEWEST_CELLS_OF_A_PEAK, GroupOfValues, Histogram, NoWaterFound, TwoGroups, WaterAndLand,
+};
 pub use viewshed::{VIEWSHED_HIDDEN, VIEWSHED_VISIBLE, viewshed};
 pub use watershed::{stream_order, watershed};
 pub use wetness_index::wetness_index;

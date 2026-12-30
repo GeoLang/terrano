@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-30: `Histogram` splits values into two groups after Otsu and finds the limit between water and land in a water index, or reports that there is none. `tasseled_cap` has the weights for Landsat 8 and 9 and Sentinel-2. `DayOfWeather::reference_evapotranspiration` and `hargreaves_evapotranspiration` are the equations of FAO 56.
 - 2026-12-30: `largest_deviation`, `slope_position` and `height_percentile` say where a cell lies in the ground around it, over windows of any size. `fitted_profile_curvature` and `fitted_tangential_curvature` fit a quadratic surface to a window, after Wood.
 - 2026-12-30: `smooth_terrain` takes the noise out of a DEM and keeps its ditches, banks and ridges, after `FeaturePreservingSmoothing` of WhiteboxTools.
 - 2026-12-30: `suitability` gives scores from 0 to 1 for several bands and their weighted mean, with no score where a band is ruled out or has no value. `pairwise_weights` gives weights from pairwise comparisons after Saaty with their consistency ratio, and `best_areas` the connected cells over a score or for a wanted total, ranked by mean score.
