@@ -22,6 +22,7 @@ mod fuel_models;
 mod geomorphon;
 mod geotiff;
 pub mod grib;
+mod groundwater;
 mod height_above_drainage;
 mod heights_from_contours;
 mod horizon;
@@ -29,6 +30,7 @@ mod hydrology;
 mod landslide_rain;
 mod least_cost;
 mod ls_factor;
+mod multigrid;
 mod pairwise_weights;
 mod patches;
 mod plant_water_use;
@@ -41,6 +43,7 @@ mod series;
 mod smooth_terrain;
 mod solar;
 mod solar_period;
+mod solute_transport;
 mod storm_runoff;
 mod streams;
 mod suitability;
@@ -91,6 +94,10 @@ pub use geotiff_reader::{
     CogLevel, Complex, GT_RASTER_TYPE_KEY, GeoKey, GeoKeyDirectory, GeoKeyValue, GeoTiffMetadata,
     Georeferencing, Nodata, RASTER_PIXEL_IS_AREA, RpcCoefficients, Sample, SampleFormat,
 };
+pub use groundwater::{
+    Aquifer, AquiferKind, CellCounts, Groundwater, GroundwaterFlow, PumpingTime, WaterBudget, Well,
+    groundwater,
+};
 pub use height_above_drainage::height_above_drainage;
 pub use heights_from_contours::{GridPlace, HeightLine, SpotHeight, heights_from_contours};
 pub use horizon::{Horizon, PointOnTerrain, SunPath};
@@ -121,6 +128,9 @@ pub use solar::{
     sun_on_slopes,
 };
 pub use solar_period::{MOST_SUNS_OF_A_PERIOD, solar_energy_of_period};
+pub use solute_transport::{
+    Pollutant, PollutantBudget, PollutantSource, PollutantSpread, most_cell_steps, solute_transport,
+};
 pub use storm_runoff::{curve_number_runoff_mm, kirpich_minutes, watershed_lag_minutes};
 pub use streams::{StreamNetwork, StreamPiece, StreamSize, flow_path, path_length, stream_basins};
 pub use suitability::{Criterion, RuledOutValues, Scoring, check_criteria, suitability};

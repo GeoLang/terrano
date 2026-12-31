@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-30: `groundwater` gives the level and the water balance of one confined or unconfined layer with rain, rivers and wells, lasting or some days after the pumping started. `solute_transport` moves a dissolved pollutant with that flow. `Error::NoSolution` is new.
 - 2026-12-30: `heights_from_contours` makes a DEM from contour lines and spot heights. The surface stays within the two contours around it, also beside walls and at the edge of the plan.
 - 2026-12-30: `valley_flatness` is the index of flat valley floors MRVBF of Gallant and Dowling (2003).
 - 2026-12-30: `raise_walls` puts walls along lines into a DEM, by a height above the ground or up to a level, without gaps at the corners of cells.

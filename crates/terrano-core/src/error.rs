@@ -14,6 +14,9 @@ pub enum Error {
     #[error("unsupported: {0}")]
     Unsupported(String),
 
+    #[error("no solution: {0}")]
+    NoSolution(String),
+
     #[error("rasters have incompatible dimensions")]
     IncompatibleRasters,
 
