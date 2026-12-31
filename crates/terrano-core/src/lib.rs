@@ -4,6 +4,7 @@
 //! and hydrological analysis.
 
 mod algebra;
+mod band_math;
 mod banded;
 mod basin;
 mod best_areas;
@@ -19,6 +20,7 @@ mod flood;
 mod focal;
 mod forest_fragmentation;
 mod fuel_models;
+mod gdaldem;
 mod geomorphon;
 mod geotiff;
 pub mod grib;
@@ -62,6 +64,7 @@ mod wildfire;
 mod zonal;
 
 pub use algebra::{BinaryOp, UnaryOp, reclassify};
+pub use band_math::BandMath;
 pub use banded::BandedRaster;
 pub use basin::{
     Basin, BasinRelief, HEIGHT_CURVE_POINTS, NearestStream, StreamSearch, basin_above,
@@ -86,6 +89,7 @@ pub use flood::flood_depth;
 pub use focal::{FocalStat, Neighborhood, focal_stats};
 pub use forest_fragmentation::{ForestFragment, NO_FOREST, forest_fragmentation};
 pub use fuel_models::fuel_model_codes;
+pub use gdaldem::{NO_SHADE, SlopeUnit, gdaldem_aspect, gdaldem_hillshade, gdaldem_slope};
 pub use geomorphon::{Landform, geomorphon};
 pub use geotiff::{
     SampleGrid, TypedBand, read_geotiff, read_geotiff_bands, write_geotiff, write_geotiff_bands,

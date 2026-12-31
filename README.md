@@ -10,6 +10,8 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 ## Features
 
 - **Terrain analysis**: hillshade (0 to 255), slope in degrees and aspect in degrees clockwise from north, all from Horn's 3x3 gradient. `slope_with_spacing` and its siblings take separate x and y cell sizes
+- **gdaldem**: `gdaldem_slope`, `gdaldem_aspect` and `gdaldem_hillshade` give the values of GDAL's `gdaldem`, in 32 bit arithmetic as it does
+- **Band math**: `BandMath` computes one band from a formula over the bands, such as `(b1 - b0) / (b1 + b0)`
 - **Curvature**: `profile_curvature` down the slope and `tangential_curvature` across it, per map unit, convex positive, from 3x3 cells or fitted to a window of any size (Wood 1996)
 - **Landforms**: `geomorphon` classifies a DEM into the ten landforms of Jasiewicz and Stepinski (2013), from the ground in eight directions out to a search distance
 - **Terrain position**: `largest_deviation` gives how far a cell is from the mean height around it, in standard deviations, and the window size where that is largest (Lindsay and others 2015). `slope_position` has the six classes of Weiss (2001), `height_percentile` the share of lower cells. Summed area tables of whole numbers give the same result in every cut of a raster
@@ -58,7 +60,7 @@ Raster algebra and terrain analysis engine for the GeoLang GIS stack.
 - **GRIB2**: `grib::scan_grib` lists every field of a GRIB2 file, numbered the way ecCodes numbers the fields of multi-field messages, with the regular lat/lon grid (template 3.0) parsed. `grib::decode_grib_field` decodes a simple-packed field to its values in file order, NaN at bitmap holes, and other packings return an error naming the template. GRIB edition 1 is refused.
 - **Gap filling**: `GapFill` fills the cells of a date without a value from the nearest clear dates before and after it, weighted by the days to each
 - **Series of one cell**: `TrendTest` (Theil-Sen slope with the Mann-Kendall test), `departure_of` (standard deviations from the years before), `season_of` (start, peak and end of a growing season)
-- **Browser build**: `terrano-wasm` is a wasm-bindgen surface over terrano-core taking flat f64 buffers: `hillshade`, `slope`, `aspect`, `reclassify`, `normalizedDifference`, `contours`, `polygonize`, `rasterize`, `focalStats`, `zonalStats`, `writeCog` and `writeCogBands`. terrano-core without the `turbojpeg` feature depends only on thiserror, flate2, weezl, ruzstd and geotiff-reader, which also depends on zune-jpeg and image-webp, so it builds for `wasm32-unknown-unknown` with no C toolchain
+- **Browser build**: `terrano-wasm` is a wasm-bindgen surface over terrano-core taking flat f64 buffers with NaN for cells without a value: `slope`, `aspect`, `hillshade`, `reclassify`, `bandMath`, `contours`, `polygonize`, `rasterize`, `focalStats`, `zonalStats`, `viewshed`, `floodDepth`, `removeDepressions`, `flowDirection`, `contributingArea`, `drainageBasins` and `writeGeotiff`. `wasm-pack build crates/terrano-wasm --target web --release` makes the package. terrano-core without the `turbojpeg` feature depends only on thiserror, flate2, weezl, ruzstd and geotiff-reader, which also depends on zune-jpeg and image-webp, so it builds for `wasm32-unknown-unknown` with no C toolchain
 
 ## Usage
 
