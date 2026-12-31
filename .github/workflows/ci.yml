@@ -24,6 +24,20 @@ jobs:
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+      - name: Install the wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo build -p terrano-wasm --target wasm32-unknown-unknown --release
+      - name: Artifact size
+        run: ls -l target/wasm32-unknown-unknown/release/terrano_wasm.wasm
+
   cog-validate:
     runs-on: ubuntu-latest
     steps:
