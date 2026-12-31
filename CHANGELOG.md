@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-31: `BandMath` computes a band from a formula, and `gdaldem_slope`, `gdaldem_aspect` and `gdaldem_hillshade` give the values of GDAL's `gdaldem`. The browser build has these, viewsheds, flood depth, drainage and `writeGeotiff`, and takes NaN for cells without a value. CI builds it.
 - 2026-12-30: `groundwater` gives the level and the water balance of one confined or unconfined layer with rain, rivers and wells, lasting or some days after the pumping started. `solute_transport` moves a dissolved pollutant with that flow. `Error::NoSolution` is new.
 - 2026-12-30: `heights_from_contours` makes a DEM from contour lines and spot heights. The surface stays within the two contours around it, also beside walls and at the edge of the plan.
 - 2026-12-30: `valley_flatness` is the index of flat valley floors MRVBF of Gallant and Dowling (2003).
