@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::Raster;
 use crate::solar::EARTH_RADIUS_METRES;
 
@@ -28,14 +30,16 @@ pub const VIEWSHED_HIDDEN: f64 = 0.0;
 /// * `observer_height` — eye height above that cell's ground, in metres
 /// * `radius` — how far the observer looks, in metres.
 ///   `f64::INFINITY` covers the whole raster.
+/// * `rows` — the rows of `dem` to compute, which are the rows of the result
 pub fn viewshed(
     dem: &Raster,
     observer_row: usize,
     observer_col: usize,
     observer_height: f64,
     radius: f64,
+    rows: Range<usize>,
 ) -> Raster {
-    let mut result = Raster::new(dem.width(), dem.height(), dem.cell_size, dem.nodata);
+    let mut result = Raster::new(dem.width(), rows.len(), dem.cell_size, dem.nodata);
     let Some(ground) = dem.get(observer_row, observer_col) else {
         return result;
     };
@@ -44,11 +48,11 @@ pub fn viewshed(
     }
     let eye = ground + observer_height;
     let radius_cells = radius / dem.cell_size;
-    result.set(observer_row, observer_col, VIEWSHED_VISIBLE);
 
-    for row in 0..dem.height() {
+    for (result_row, row) in rows.enumerate() {
         for col in 0..dem.width() {
             if row == observer_row && col == observer_col {
+                result.set(result_row, col, VIEWSHED_VISIBLE);
                 continue;
             }
             let target = dem.get(row, col).unwrap();
@@ -74,7 +78,7 @@ pub fn viewshed(
             } else {
                 VIEWSHED_HIDDEN
             };
-            result.set(row, col, value);
+            result.set(result_row, col, value);
         }
     }
     result
@@ -166,10 +170,14 @@ mod tests {
         dem
     }
 
+    fn whole_viewshed(dem: &Raster, row: usize, col: usize, height: f64, radius: f64) -> Raster {
+        viewshed(dem, row, col, height, radius, 0..dem.height())
+    }
+
     #[test]
     fn flat_ground_is_all_visible() {
         let dem = flat(9, 9);
-        let vs = viewshed(&dem, 4, 4, 2.0, f64::INFINITY);
+        let vs = whole_viewshed(&dem, 4, 4, 2.0, f64::INFINITY);
         for row in 0..9 {
             for col in 0..9 {
                 assert_eq!(vs.get(row, col).unwrap(), VIEWSHED_VISIBLE, "({row},{col})");
@@ -181,7 +189,7 @@ mod tests {
     fn a_wall_hides_the_ground_behind_it() {
         let (width, height) = (11usize, 5usize);
         let dem = walled(width, height, 5, 50.0);
-        let vs = viewshed(&dem, 2, 0, 2.0, f64::INFINITY);
+        let vs = whole_viewshed(&dem, 2, 0, 2.0, f64::INFINITY);
 
         for col in 1..5 {
             assert_eq!(
@@ -212,7 +220,7 @@ mod tests {
     #[test]
     fn an_eye_above_the_wall_sees_over_it() {
         let dem = walled(11, 5, 5, 50.0);
-        let vs = viewshed(&dem, 2, 0, 200.0, f64::INFINITY);
+        let vs = whole_viewshed(&dem, 2, 0, 200.0, f64::INFINITY);
         // eye 200, wall top 50 five cells out: the shadow reaches 6.67 cells
         assert_eq!(
             vs.get(2, 6).unwrap(),
@@ -240,8 +248,8 @@ mod tests {
         }
         let count_visible =
             |vs: &Raster| vs.data().iter().filter(|&&v| v == VIEWSHED_VISIBLE).count();
-        let peak = viewshed(&dem, 2, 5, 2.0, f64::INFINITY);
-        let foot = viewshed(&dem, 2, 0, 2.0, f64::INFINITY);
+        let peak = whole_viewshed(&dem, 2, 5, 2.0, f64::INFINITY);
+        let foot = whole_viewshed(&dem, 2, 0, 2.0, f64::INFINITY);
         assert!(
             count_visible(&peak) > count_visible(&foot),
             "peak {} vs foot {}",
@@ -253,7 +261,7 @@ mod tests {
     #[test]
     fn the_sea_ends_at_the_horizon() {
         let mut sea = Raster::from_vec(41, 1, vec![0.0; 41], 1000.0, NODATA).unwrap();
-        let seen = viewshed(&sea, 0, 0, 10.0, f64::INFINITY);
+        let seen = whole_viewshed(&sea, 0, 0, 10.0, f64::INFINITY);
         // the horizon of an eye at 10 m is 12.2 km away, and 11.3 km without refraction
         for col in 1..41 {
             let expected = if col <= 12 {
@@ -267,7 +275,7 @@ mod tests {
         // 21.3 m is the height that reaches the line of sight at 30 km
         for (island, expected) in [(20.0, VIEWSHED_HIDDEN), (23.0, VIEWSHED_VISIBLE)] {
             sea.set(0, 30, island);
-            let seen = viewshed(&sea, 0, 0, 10.0, f64::INFINITY);
+            let seen = whole_viewshed(&sea, 0, 0, 10.0, f64::INFINITY);
             assert_eq!(seen.get(0, 30).unwrap(), expected, "island of {island} m");
         }
     }
@@ -275,7 +283,7 @@ mod tests {
     #[test]
     fn cells_past_the_radius_have_no_verdict() {
         let dem = Raster::from_vec(9, 9, vec![0.0; 81], 10.0, NODATA).unwrap();
-        let vs = viewshed(&dem, 4, 4, 2.0, 25.0);
+        let vs = whole_viewshed(&dem, 4, 4, 2.0, 25.0);
         // cells are 10 units wide, so the radius reaches 2.5 of them
         assert_eq!(vs.get(4, 6).unwrap(), VIEWSHED_VISIBLE);
         assert!(vs.is_nodata(vs.get(4, 7).unwrap()));
@@ -285,10 +293,10 @@ mod tests {
     fn an_observer_with_no_ground_under_it_sees_nothing() {
         let mut dem = flat(5, 5);
         dem.set(2, 2, NODATA);
-        let vs = viewshed(&dem, 2, 2, 2.0, f64::INFINITY);
+        let vs = whole_viewshed(&dem, 2, 2, 2.0, f64::INFINITY);
         assert!(vs.data().iter().all(|&v| vs.is_nodata(v)));
 
-        let outside = viewshed(&flat(5, 5), 9, 9, 2.0, f64::INFINITY);
+        let outside = whole_viewshed(&flat(5, 5), 9, 9, 2.0, f64::INFINITY);
         assert!(outside.data().iter().all(|&v| outside.is_nodata(v)));
     }
 
@@ -296,8 +304,27 @@ mod tests {
     fn nodata_terrain_blocks_nothing_and_gets_no_verdict() {
         let mut dem = flat(7, 3);
         dem.set(1, 3, NODATA);
-        let vs = viewshed(&dem, 1, 0, 2.0, f64::INFINITY);
+        let vs = whole_viewshed(&dem, 1, 0, 2.0, f64::INFINITY);
         assert!(vs.is_nodata(vs.get(1, 3).unwrap()));
         assert_eq!(vs.get(1, 6).unwrap(), VIEWSHED_VISIBLE);
+    }
+
+    #[test]
+    fn parts_of_the_rows_have_the_cells_of_the_whole_raster() {
+        const SIDE: usize = 40;
+        let heights = (0..SIDE * SIDE)
+            .map(|cell| ((cell * 7919) % 101) as f64 / 10.0 + (cell / SIDE) as f64)
+            .collect();
+        let mut dem = Raster::from_vec(SIDE, SIDE, heights, 10.0, NODATA).unwrap();
+        dem.set(17, 21, NODATA);
+        let whole = whole_viewshed(&dem, 16, 20, 5.0, 180.0);
+        for value in [VIEWSHED_VISIBLE, VIEWSHED_HIDDEN, NODATA] {
+            assert!(whole.data().contains(&value), "no cell has {value}");
+        }
+        let parts: Vec<f64> = [0..7, 7..17, 17..SIDE]
+            .into_iter()
+            .flat_map(|rows| viewshed(&dem, 16, 20, 5.0, 180.0, rows).into_data())
+            .collect();
+        assert_eq!(parts, whole.data());
     }
 }

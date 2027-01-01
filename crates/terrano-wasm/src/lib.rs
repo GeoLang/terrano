@@ -1,6 +1,6 @@
 use terrano_core::{
     BandMath, BandedRaster, CellSpacing, CogParams, Compression, FocalStat, GeoKeyDirectory,
-    Neighborhood, Predictor, Raster, RegionPolygon, SampleFormat, SlopeUnit, VIEWSHED_VISIBLE,
+    Neighborhood, Predictor, Raster, RegionPolygon, SampleFormat, SlopeUnit,
 };
 use wasm_bindgen::prelude::*;
 
@@ -233,7 +233,7 @@ pub fn zonal_stats(
     Ok(rows.into_iter().flat_map(numbers).collect())
 }
 
-// 1 where the ground is visible, 0 where it is hidden, and NaN outside the radius
+// 1 where the ground is visible, 0 where it is hidden, and NaN outside the radius, for some of the rows
 #[wasm_bindgen]
 #[expect(clippy::too_many_arguments)]
 pub fn viewshed(
@@ -245,13 +245,18 @@ pub fn viewshed(
     row: usize,
     eye_height: f64,
     radius: f64,
+    first_row: usize,
+    row_count: usize,
 ) -> Answer<Vec<f64>> {
     let dem = raster(heights, width, height, cell_size)?;
-    let seen = terrano_core::viewshed(&dem, row, column, eye_height, radius);
-    if seen.get(row, column) != Some(VIEWSHED_VISIBLE) {
+    if dem
+        .get(row, column)
+        .is_none_or(|ground| dem.is_nodata(ground))
+    {
         return Err(JsError::new("the raster has no height at the observer"));
     }
-    Ok(seen.into_data())
+    let rows = first_row..first_row + row_count;
+    Ok(terrano_core::viewshed(&dem, row, column, eye_height, radius, rows).into_data())
 }
 
 // starts are flat columns and rows
@@ -487,7 +492,7 @@ mod tests {
     fn a_wall_hides_the_ground_behind_it() {
         let mut heights = vec![0.0; 7];
         heights[3] = 50.0;
-        let seen = viewshed(heights, 7, 1, 1.0, 0, 0, 1.7, 100.0).unwrap();
+        let seen = viewshed(heights, 7, 1, 1.0, 0, 0, 1.7, 100.0, 0, 1).unwrap();
         assert_eq!(seen, [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
     }
 
